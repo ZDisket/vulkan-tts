@@ -21,6 +21,25 @@ Ready-to-run Vulkan/CPU weight packs (FP16 + INT8) are hosted on Hugging Face:
 | [`vulkan_tts/`](vulkan_tts/) | **MOSS-TTS** (global + local transformer, MOSS audio codec prefix, 48 kHz iSTFTNet vocoder) | [`ZDisket/moss-tts-pny-vulkan`](https://huggingface.co/ZDisket/moss-tts-pny-vulkan) |
 | [`qwen3_sft/`](qwen3_sft/) | Conditioned Qwen3-TTS SFT & data preparation scripts (AdaRMSNorm + `EmotionConditioner`) | — |
 
+## Performance & Memory Benchmarks (48 kHz iSTFTNet3)
+
+All benchmarks below measure steady-state end-to-end synthesis (Talker + Code Predictor / Local Transformer + 48 kHz **iSTFTNet3** vocoder) on a matched utterance across **NVIDIA GPU** (Vulkan 1.3 + cooperative matrix) and **Native SIMD CPU** (AVX-512, zero Vulkan initialization).
+
+![End-to-End TTS Performance (x Realtime)](docs/benchmark_speed.png)
+
+![Peak Memory Footprint (VRAM & System RAM)](docs/benchmark_memory.png)
+
+| Model | Device | Precision | Speed (`× RT`) | Decode (`48 kHz iSTFTNet3`) | Peak VRAM | Peak System RAM |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **Chollima** *(Qwen3-TTS 0.6B)* | NVIDIA GPU | FP16 | **`11.93×`** | `10.9 ms/s` (`92× RT`) | `1.52 GiB` | `0.66 GiB` |
+| **Chollima** *(Qwen3-TTS 0.6B)* | NVIDIA GPU | INT8 | **`19.12×`** | `10.5 ms/s` (`95× RT`) | **`1.00 GiB`** | `0.57 GiB` |
+| **Chollima** *(Qwen3-TTS 0.6B)* | Native CPU (AVX-512) | FP16 | **`1.67×`** | `179 ms/s` (`5.6× RT`) | — | `2.04 GiB` |
+| **Chollima** *(Qwen3-TTS 0.6B)* | Native CPU (AVX-512) | INT8 | **`2.35×`** | `176 ms/s` (`5.7× RT`) | — | **`1.42 GiB`** |
+| **MOSS-TTS** | NVIDIA GPU | FP16 | **`2.94×`** | `22.4 ms/s` (`45× RT`) | `6.28 GiB` | `0.94 GiB` |
+| **MOSS-TTS** | NVIDIA GPU | INT8 | **`4.59×`** | `22.2 ms/s` (`45× RT`) | `4.05 GiB` | `0.66 GiB` |
+| **MOSS-TTS** | Native CPU (AVX-512) | FP16 | **`0.36×`** | `199 ms/s` (`5.0× RT`) | — | `7.32 GiB` |
+| **MOSS-TTS** | Native CPU (AVX-512) | INT8 | **`0.56×`** | `201 ms/s` (`5.0× RT`) | — | `4.70 GiB` |
+
 ## Key Features
 
 - **Cross-vendor Vulkan 1.3 compute backend**: Custom GLSL compute shaders (compiled to SPIR-V at build time) supporting NVIDIA, AMD, Intel, and software Vulkan (`lavapipe`).
