@@ -1,0 +1,49 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(set = 0, binding = 0, std430) readonly buffer Weight { uint weight[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Input { float inputValue[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float outputValue[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Scale { float scale[]; };
+layout(push_constant) uniform Parameters { uint rows; uint cols; uint format; uint batch; } p;
+layout(local_size_x = 128) in;
+
+void main() {
+    uint subgroups = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint row = (gl_WorkGroupID.x * subgroups + gl_SubgroupID) * 2u;
+    if (row >= p.rows) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    vec2 laneSum = vec2(0.0);
+    if (p.format == 0u) {
+        uint count = p.cols / 2u;
+        uint first = row * count;
+        uint second = first + count;
+        for (uint pair = lane; pair < count; pair += gl_SubgroupSize) {
+            vec2 a = unpackHalf2x16(weight[first + pair]);
+            vec2 b = unpackHalf2x16(weight[second + pair]);
+            uint column = pair * 2u;
+            laneSum = fma(vec2(a.x, b.x), vec2(inputValue[column]), laneSum);
+            laneSum = fma(vec2(a.y, b.y), vec2(inputValue[column + 1u]), laneSum);
+        }
+    } else {
+        uint count = p.cols / 4u;
+        uint first = row * count;
+        uint second = first + count;
+        for (uint quad = lane; quad < count; quad += gl_SubgroupSize) {
+            ivec2 packed = ivec2(weight[first + quad], weight[second + quad]);
+            uint column = quad * 4u;
+            laneSum = fma(vec2(bitfieldExtract(packed, 0, 8)), vec2(inputValue[column]), laneSum);
+            laneSum = fma(vec2(bitfieldExtract(packed, 8, 8)), vec2(inputValue[column + 1u]), laneSum);
+            laneSum = fma(vec2(bitfieldExtract(packed, 16, 8)), vec2(inputValue[column + 2u]), laneSum);
+            laneSum = fma(vec2(bitfieldExtract(packed, 24, 8)), vec2(inputValue[column + 3u]), laneSum);
+        }
+    }
+    float first = subgroupAdd(laneSum.x);
+    float second = subgroupAdd(laneSum.y);
+    if (subgroupElect()) {
+        outputValue[row] = first * (p.format == 2u ? scale[row] : 1.0);
+        outputValue[row + 1u] = second * (p.format == 2u ? scale[row + 1u] : 1.0);
+    }
+}

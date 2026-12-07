@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "audio_gelu.glsl"
+#include "audio_spectral_64x64.glsl"

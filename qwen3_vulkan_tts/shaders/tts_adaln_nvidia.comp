@@ -1,0 +1,35 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Hidden { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer NormWeight { float weight[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Coefficients { float coefficient[]; };
+layout(push_constant) uniform Params { uint width; } p;
+
+shared float warpSums[4];
+
+float fp16(float value) {
+    return value;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x * p.width;
+    float sum = 0.0;
+    for (uint i = lane; i < p.width; i += 128u) {
+        float v = x[row + i];
+        sum += fp16(v * v);
+    }
+    float ws = subgroupAdd(sum);
+    if (subgroupElect()) warpSums[gl_SubgroupID] = ws;
+    barrier();
+    float mean = ((warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])) / float(p.width);
+    float scale = fp16(inversesqrt(fp16(fp16(mean) + 1e-6)));
+    for (uint i = lane; i < p.width; i += 128u) {
+        float v = x[row + i];
+        float normed = fp16(fp16(v * scale) * weight[i]);
+        float adapt = fp16(fp16(normed * coefficient[i]) + coefficient[p.width + i]);
+        x[row + i] = fp16(v + adapt);
+    }
+}

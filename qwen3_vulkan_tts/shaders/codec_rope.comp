@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "codec_half.glsl"
+layout(local_size_x = 128) in;
+layout(set=0, binding=0, std430) buffer Projected { float qkv[]; };
+layout(set=0, binding=1, std430) readonly buffer Rotations { vec2 cs[]; };
+layout(push_constant) uniform Shape { uint width; uint roundOnly; } p;
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    uint frame = gl_WorkGroupID.y;
+    if (pair >= p.width / 2u) return;
+    if (p.roundOnly != 0u) {
+        uint index = frame * p.width + pair * 2u;
+        qkv[index] = halfRound(qkv[index]);
+        qkv[index + 1u] = halfRound(qkv[index + 1u]);
+        return;
+    }
+    uint index = frame * p.width * 3u + pair * 2u;
+    vec2 rot = cs[frame * 32u + pair % 32u];
+    for (uint kind = 0; kind < 2u; ++kind) {
+        float a = halfRound(qkv[index]);
+        float b = halfRound(qkv[index + 1u]);
+        precise float real = a * rot.x - b * rot.y;
+        precise float imag = a * rot.y + b * rot.x;
+        qkv[index] = halfRound(real);
+        qkv[index + 1u] = halfRound(imag);
+        index += p.width;
+    }
+    qkv[index] = halfRound(qkv[index]);
+    qkv[index + 1u] = halfRound(qkv[index + 1u]);
+}

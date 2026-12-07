@@ -1,0 +1,16 @@
+#version 450
+
+layout(local_size_x = 128u) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Scale { float scale[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Concat { float outBuf[]; };
+layout(push_constant) uniform Parameters { uint rows; uint channels; uint slot; uint totalChannels; } p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint count = p.rows * p.channels;
+    if (idx >= count) return;
+    const uint t = idx / p.channels;
+    const uint c = idx - t * p.channels;
+    outBuf[t * p.totalChannels + p.slot * p.channels + c] = x[idx] * scale[c];
+}

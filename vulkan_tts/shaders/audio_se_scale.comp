@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 256u) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Fc0 { float fc0[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Fc2 { float fc2[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Scale { float scaleOut[]; };
+layout(push_constant) uniform Parameters { uint rows; uint channels; uint hidden; } p;
+
+shared float s_mean[256];
+shared float s_hidden[32];
+
+void main() {
+    const uint c = gl_LocalInvocationID.x;
+    if (c < p.channels) {
+        float sum = 0.0;
+        for (uint t = 0u; t < p.rows; ++t) sum += x[t * p.channels + c];
+        s_mean[c] = sum / float(p.rows);
+    }
+    barrier();
+    if (c < p.hidden) {
+        float acc = 0.0;
+        const uint off = c * p.channels;
+        for (uint i = 0u; i < p.channels; ++i) acc = fma(fc0[off + i], s_mean[i], acc);
+        s_hidden[c] = max(acc, 0.0);
+    }
+    barrier();
+    if (c < p.channels) {
+        float acc = 0.0;
+        const uint off = c * p.hidden;
+        for (uint i = 0u; i < p.hidden; ++i) acc = fma(fc2[off + i], s_hidden[i], acc);
+        scaleOut[c] = 1.0 / (1.0 + exp(-acc));
+    }
+}

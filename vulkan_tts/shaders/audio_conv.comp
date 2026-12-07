@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "audio_gelu.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+#include "audio_conv_layout.glsl"
+shared float input_tile[16][17];
+shared float weight_tile[16][17];
+
+#include "audio_conv_io.glsl"
+
+void main() {
+    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    int group_site = int(gl_WorkGroupID.x) * 16;
+    int group_channel = int(gl_WorkGroupID.y) * 16;
+    int oc = group_channel + lane.x;
+    int site = group_site + lane.y;
+    int phase = int(gl_WorkGroupID.z);
+    int step_x = p.transpose != 0 ? p.stride_x : 1;
+    int step_y = p.transpose != 0 ? p.stride_y : 1;
+    int phase_x = phase % step_x;
+    int phase_y = phase / step_x;
+    int sites_wide = (p.output_width + step_x - 1) / step_x;
+    int oy = (site / sites_wide) * step_y + phase_y;
+    int ox = (site % sites_wide) * step_x + phase_x;
+    float sum = 0.0;
+    if (p.depthwise != 0) {
+        if (oy >= p.output_height || ox >= p.output_width || oc >= p.output_channels) return;
+        ivec2 pos = ivec2(ox, oy + p.output_first_y);
+        for (int ky = 0; ky < p.kernel_y; ++ky) {
+            for (int kx = 0; kx < p.kernel_x; ++kx) {
+                float w = weight_data[(oc * p.kernel_y + ky) * p.kernel_x + kx];
+                sum = fma(load_input(source_position(pos, ivec2(kx, ky)), oc), w, sum);
+            }
+        }
+    } else {
+        // Collate outputs with the same transpose stride phase so each tile can
+        // share weights and skip the coefficients landing between input samples.
+        int tap_x = p.transpose != 0 ? (phase_x + p.pad_x) % step_x : 0;
+        int tap_y = p.transpose != 0 ? (phase_y + p.output_first_y + p.pad_y) % step_y : 0;
+        int taps_x = (p.kernel_x - tap_x + step_x - 1) / step_x;
+        int taps_y = (p.kernel_y - tap_y + step_y - 1) / step_y;
+        int count = p.input_channels * taps_x * taps_y;
+        ivec2 pos = ivec2(ox, oy + p.output_first_y);
+        for (int k = 0; k < count; k += 16) {
+            int i = k + lane.x;
+            if (i < count) {
+                int ic = i % p.input_channels;
+                int tile = i / p.input_channels;
+                int kx = tap_x + (tile % taps_x) * step_x;
+                int ky = tap_y + (tile / taps_x) * step_y;
+                input_tile[lane.y][lane.x] = load_input(source_position(pos, ivec2(kx, ky)), ic);
+                int wc = group_channel + lane.y;
+                weight_tile[lane.y][lane.x] = wc < p.output_channels ?
+                    weight_data[((wc * p.kernel_y + ky) * p.kernel_x + kx) * p.input_channels + ic] : 0.0;
+            } else {
+                input_tile[lane.y][lane.x] = 0.0;
+                weight_tile[lane.y][lane.x] = 0.0;
+            }
+            barrier();
+            for (int j = 0; j < 16; ++j) sum = fma(input_tile[lane.y][j], weight_tile[lane.x][j], sum);
+            barrier();
+        }
+        if (oy >= p.output_height || ox >= p.output_width || oc >= p.output_channels) return;
+    }
+    sum += bias_data[oc];
+    if (p.activation != 0) sum = gelu(sum);
+    output_data[(oy * p.output_width + ox) * p.output_channels + oc] = sum;
+}

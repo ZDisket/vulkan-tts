@@ -1,0 +1,15 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set=0, binding=0, std430) buffer Activations { float values[]; };
+layout(set=0, binding=1, std430) readonly buffer GeluTable { float roundedGelu[]; };
+layout(push_constant) uniform Shape { uint columns; uint rows; } p;
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (col >= p.columns || row >= p.rows) return;
+    uint index = row * p.columns + col;
+    uint halfBits = packHalf2x16(vec2(values[index], 0.0)) & 65535u;
+    values[index] = roundedGelu[halfBits];
+}

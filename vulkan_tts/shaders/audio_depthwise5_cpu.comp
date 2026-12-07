@@ -1,0 +1,45 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Process four channels per invocation while retaining the original 5x5 tap order.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer InputData { vec4 input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { vec4 bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { vec4 output_data[]; };
+layout(push_constant) uniform Parameters {
+    int input_first_y;
+    int input_height;
+    int input_width;
+    int input_channels;
+    int output_first_y;
+    int output_height;
+    int output_width;
+} p;
+
+void main() {
+    const int site = int(gl_WorkGroupID.x) * 8 + int(gl_LocalInvocationID.y);
+    const int channel = int(gl_WorkGroupID.y) * 8 + int(gl_LocalInvocationID.x);
+    const int channels = p.input_channels / 4;
+    const int local_y = site / p.output_width;
+    if (channel >= channels || local_y >= p.output_height) return;
+
+    const int first_row = p.output_first_y + local_y - p.input_first_y - 2;
+    const int first_column = site % p.output_width - 2;
+    vec4 sum = vec4(0.0);
+    [[unroll]] for (int ky = 0; ky < 5; ++ky) {
+        const int row = first_row + ky;
+        const bool active_row = row >= 0 && row < p.input_height;
+        const int row_offset = row * p.input_width;
+        [[unroll]] for (int kx = 0; kx < 5; ++kx) {
+            const int column = first_column + kx;
+            const bool valid = active_row && column >= 0 && column < p.input_width;
+            const vec4 value = valid ? input_data[(row_offset + column) * channels + channel] : vec4(0.0);
+            const int weight_at = channel * 4 * 25 + ky * 5 + kx;
+            const vec4 weight = vec4(weight_data[weight_at], weight_data[weight_at + 25],
+                                     weight_data[weight_at + 50], weight_data[weight_at + 75]);
+            sum = fma(value, weight, sum);
+        }
+    }
+    output_data[site * channels + channel] = sum + bias_data[channel];
+}

@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "linear_core.glsl"
+
+layout(local_size_x = 128) in;
+shared float partial[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint sampleIndex = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    partial[lane] = dotRow(row, sampleIndex, lane, 128u);
+    barrier();
+    for (uint width = 64u; width != 0u; width /= 2u) {
+        if (lane < width) {
+            partial[lane] += partial[lane + width];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        outputValue[sampleIndex * p.rows + row] = partial[0] * (p.format == 2u ? scale[row] : 1.0);
+    }
+}

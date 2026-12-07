@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MOSS_FIXED_ATTENTION_TILES
+#include "tts_attention.glsl"

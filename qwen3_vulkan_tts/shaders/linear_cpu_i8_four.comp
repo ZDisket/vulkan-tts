@@ -1,0 +1,30 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weight { uint packed[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Input { float inputValue[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float outputValue[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Scale { float scale[]; };
+layout(push_constant) uniform Parameters { uint rows; uint cols; uint format; uint batch; } p;
+
+void main() {
+    uint subgroups = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint row = (gl_WorkGroupID.x * subgroups + gl_SubgroupID) * 4u;
+    if (row >= p.rows) return;
+    uint wordsPerRow = p.cols / 4u;
+    uvec4 base = (uvec4(row) + uvec4(0u, 1u, 2u, 3u)) * wordsPerRow;
+    vec4 sums = vec4(0.0);
+    for (uint word = gl_SubgroupInvocationID; word < wordsPerRow; word += gl_SubgroupSize) {
+        ivec4 weights = ivec4(packed[base.x + word], packed[base.y + word],
+                              packed[base.z + word], packed[base.w + word]);
+        for (int byteIndex = 0; byteIndex < 4; ++byteIndex) {
+            float x = inputValue[4u * word + uint(byteIndex)];
+            sums = fma(vec4(bitfieldExtract(weights, 8 * byteIndex, 8)), vec4(x), sums);
+        }
+    }
+    vec4 totals = vec4(subgroupAdd(sums.x), subgroupAdd(sums.y), subgroupAdd(sums.z), subgroupAdd(sums.w));
+    if (subgroupElect()) {
+        for (uint i = 0u; i < 4u; ++i) outputValue[row + i] = totals[i] * scale[row + i];
+    }
+}

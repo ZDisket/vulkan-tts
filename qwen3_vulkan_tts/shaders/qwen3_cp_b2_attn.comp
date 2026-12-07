@@ -1,0 +1,135 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Batch=2 Causal Attention for Code Predictor positions 0 (past_hidden) & 1 (c0_emb).
+// - Position 0 has visible=1: softmax([score]) == [1.0], so out[0] = V[0] directly (Q[0] not needed!).
+// - Position 1 has visible=2: exact 2-key attention using K[0], K[1], V[0], V[1] directly in registers/shared!
+// - Zero KV-cache DRAM reads; writes packed FP16 K[0], V[0], K[1], V[1] to cp_kv[0..1].
+// - When tok0CacheOnly == 1 (final CP layer), writes out[1] to outputValues[0..2047] and copies cpX[1024..2047] -> cpC0[0..1023].
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Query { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { float v[]; };
+layout(set = 0, binding = 3, std430) readonly buffer QueryNorm { float qWeight[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyNorm { float kWeight[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer KeyCache { uint keys[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer ValueCache { uint values[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Rotary { float rope[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer Output { float outputValues[]; };
+layout(set = 0, binding = 9, std430) readonly buffer CpX { float cpX[]; };
+layout(set = 0, binding = 10, std430) writeonly buffer CpC0 { float cpC0[]; };
+layout(push_constant) uniform Parameters { uint tok0CacheOnly; } p;
+
+shared float warpS[3][4];
+shared float normQ1[128];
+shared float normK0[128];
+shared float normK1[128];
+shared float rotQ1[128];
+shared float rotK1[128];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint qIndex = head * 128u + lane;
+    const uint kvHead = head >> 1u;
+    const uint kvBase = kvHead * 128u;
+    const uint keyHead = kvHead * 64u;
+
+    // Optional copy of cpX[1024..2047] -> cpC0[0..1023] for final CP layer's batch=1 o_proj/MLP
+    if (p.tok0CacheOnly != 0u && head < 8u) {
+        const uint col = head * 128u + lane;
+        cpC0[col] = cpX[1024u + col];
+    }
+
+    // Load Q[1], K[0], K[1]
+    const float q1x = q[2048u + qIndex];
+    const float k0x = k[kvBase + lane];
+    const float k1x = k[1024u + kvBase + lane];
+
+    const float wq1 = subgroupAdd(q1x * q1x);
+    const float wk0 = subgroupAdd(k0x * k0x);
+    const float wk1 = subgroupAdd(k1x * k1x);
+    if (subgroupElect()) {
+        warpS[0][gl_SubgroupID] = wq1;
+        warpS[1][gl_SubgroupID] = wk0;
+        warpS[2][gl_SubgroupID] = wk1;
+    }
+    barrier();
+
+    const float scQ1 = inversesqrt(((warpS[0][0] + warpS[0][1]) + (warpS[0][2] + warpS[0][3])) / 128.0 + 1e-6);
+    const float scK0 = inversesqrt(((warpS[1][0] + warpS[1][1]) + (warpS[1][2] + warpS[1][3])) / 128.0 + 1e-6);
+    const float scK1 = inversesqrt(((warpS[2][0] + warpS[2][1]) + (warpS[2][2] + warpS[2][3])) / 128.0 + 1e-6);
+
+    const float qw = qWeight[lane];
+    const float kw = kWeight[lane];
+    normQ1[lane] = q1x * scQ1 * qw;
+    normK0[lane] = k0x * scK0 * kw;  // pos 0 RoPE is identity (cos=1, sin=0)!
+    normK1[lane] = k1x * scK1 * kw;
+    barrier();
+
+    // Apply pos 1 RoPE to Q[1] and K[1], and pack/store K[0], V[0], K[1], V[1] to KV cache
+    if (lane < 64u) {
+        const float c1 = rope[128u + lane];
+        const float s1 = rope[128u + 64u + lane];
+
+        const float qa = normQ1[lane];
+        const float qb = normQ1[lane + 64u];
+        rotQ1[lane] = qa * c1 - qb * s1;
+        rotQ1[lane + 64u] = qb * c1 + qa * s1;
+
+        const float ka = normK1[lane];
+        const float kb = normK1[lane + 64u];
+        rotK1[lane] = ka * c1 - kb * s1;
+        rotK1[lane + 64u] = kb * c1 + ka * s1;
+    }
+    barrier();
+
+    if (lane < 64u && (head & 1u) == 0u) {
+        const uint p0 = keyHead + lane;
+        const uint p1 = 512u + keyHead + lane;
+        const uint vi = kvBase + lane * 2u;
+        keys[p0] = packHalf2x16(vec2(normK0[lane * 2u], normK0[lane * 2u + 1u]));
+        values[p0] = packHalf2x16(vec2(v[vi], v[vi + 1u]));
+        keys[p1] = packHalf2x16(vec2(rotK1[lane * 2u], rotK1[lane * 2u + 1u]));
+        values[p1] = packHalf2x16(vec2(v[1024u + vi], v[1024u + vi + 1u]));
+    }
+
+    // Match FP16 KV-cache rounding for exact parity with sequential pos 0 -> pos 1
+    const uint pairBase = lane & ~1u;
+    const uint halfSel = lane & 1u;
+    const vec2 pk0 = unpackHalf2x16(packHalf2x16(vec2(normK0[pairBase], normK0[pairBase + 1u])));
+    const vec2 pk1 = unpackHalf2x16(packHalf2x16(vec2(rotK1[pairBase], rotK1[pairBase + 1u])));
+    const float fk0 = halfSel == 0u ? pk0.x : pk0.y;
+    const float fk1 = halfSel == 0u ? pk1.x : pk1.y;
+    const float fq1 = rotQ1[lane];
+
+    const float wd0 = subgroupAdd(fq1 * fk0);
+    const float wd1 = subgroupAdd(fq1 * fk1);
+    if (subgroupElect()) {
+        warpS[0][gl_SubgroupID] = wd0;
+        warpS[1][gl_SubgroupID] = wd1;
+    }
+    barrier();
+
+    const float s0 = ((warpS[0][0] + warpS[0][1]) + (warpS[0][2] + warpS[0][3])) * 0.0883883476;
+    const float s1 = ((warpS[1][0] + warpS[1][1]) + (warpS[1][2] + warpS[1][3])) * 0.0883883476;
+    const float peak = max(s0, s1);
+    const float e0 = exp(s0 - peak);
+    const float e1 = exp(s1 - peak);
+    const float invNorm = 1.0 / (e0 + e1);
+    const float w0 = e0 * invNorm;
+    const float w1 = e1 * invNorm;
+
+    const vec2 pv0 = unpackHalf2x16(packHalf2x16(vec2(v[kvBase + pairBase], v[kvBase + pairBase + 1u])));
+    const vec2 pv1 = unpackHalf2x16(packHalf2x16(vec2(v[1024u + kvBase + pairBase], v[1024u + kvBase + pairBase + 1u])));
+    const float fv0 = halfSel == 0u ? pv0.x : pv0.y;
+    const float fv1 = halfSel == 0u ? pv1.x : pv1.y;
+
+    const float out1 = fma(w0, fv0, w1 * fv1);
+    if (p.tok0CacheOnly != 0u) {
+        outputValues[qIndex] = out1;
+    } else {
+        outputValues[qIndex] = fv0;
+        outputValues[2048u + qIndex] = out1;
+    }
+}

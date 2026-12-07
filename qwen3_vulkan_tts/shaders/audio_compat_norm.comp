@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exact_fp32.glsl"
+
+// Match the spectral stack's original scalar host normalization. Each
+// invocation owns a whole row, including every read before its own stores.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint width; uint group_stride; } p;
+
+void main() {
+    uint row = ((gl_WorkGroupID.y * p.group_stride) + gl_WorkGroupID.x) * 32 + gl_LocalInvocationID.x;
+    if (row >= p.rows) return;
+    uint base = row * p.width;
+    precise float sum = 0.0;
+    for (uint c = 0; c < p.width; ++c) sum += input_data[base + c];
+    precise float mean = p.width == 128u ? sum * 0.0078125 : exactQuotient(sum, float(p.width));
+    precise float variance = 0.0;
+    for (uint c = 0; c < p.width; ++c) {
+        precise float delta = input_data[base + c] - mean;
+        variance += delta * delta;
+    }
+    precise float average_variance = p.width == 128u ? variance * 0.0078125 : exactQuotient(variance, float(p.width));
+    precise float inverse_std = exactQuotient(1.0, exactSqrt(average_variance + 1e-5));
+    for (uint c = 0; c < p.width; ++c) {
+        precise float value = (input_data[base + c] - mean) * inverse_std * weight_data[c] + bias_data[c];
+        output_data[base + c] = value;
+    }
+}

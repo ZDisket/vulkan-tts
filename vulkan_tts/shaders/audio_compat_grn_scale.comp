@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exact_fp32.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer SumData { float sum_data[]; };
+layout(std430, binding = 1) readonly buffer GammaData { float gamma_data[]; };
+layout(std430, binding = 2) writeonly buffer ScaleData { float scale_data[]; };
+layout(push_constant) uniform Parameters { uint width; } p;
+shared float response[512];
+shared float regularized_mean;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    for (uint c = lane; c < p.width; c += 64u) response[c] = exactSqrt(sum_data[c]);
+    barrier();
+    if (lane == 0u) {
+        precise float sum = 0.0;
+        for (uint c = 0; c < p.width; ++c) sum += response[c];
+        precise float mean = p.width == 512u ? sum * 0.001953125 : exactQuotient(sum, float(p.width));
+        regularized_mean = mean + 1e-6;
+    }
+    barrier();
+    for (uint c = lane; c < p.width; c += 64u) {
+        precise float numerator = gamma_data[c] * response[c];
+        scale_data[c] = exactQuotient(numerator, regularized_mean);
+    }
+}

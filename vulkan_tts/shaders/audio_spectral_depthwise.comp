@@ -1,0 +1,67 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Each workgroup shares a two-cell halo across an 8 by 8 tile.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters {
+    int input_first_y;
+    int input_height;
+    int input_width;
+    int input_channels;
+    int output_first_y;
+    int output_height;
+    int output_width;
+} p;
+
+const int tile_channels = 16;
+const int tile_columns = 8;
+const int tile_rows = 8;
+const int halo_width = tile_columns + 4;
+const int halo_height = tile_rows + 4;
+const int tile_elements = halo_width * halo_height * tile_channels;
+shared float tile[tile_elements];
+
+void main() {
+    const int first_x = int(gl_WorkGroupID.x) * tile_columns;
+    const int first_y = int(gl_WorkGroupID.y) * tile_rows;
+    const int first_channel = int(gl_WorkGroupID.z) * tile_channels;
+    const int input_first_y = first_y + p.output_first_y - p.input_first_y - 2;
+    for (int index = int(gl_LocalInvocationIndex); index < tile_elements; index += tile_channels * tile_columns) {
+        const int site = index / tile_channels;
+        const int input_x = first_x + site % halo_width - 2;
+        const int input_y = input_first_y + site / halo_width;
+        const int channel = first_channel + index % tile_channels;
+        const bool valid = input_y >= 0 && input_y < p.input_height &&
+                           input_x >= 0 && input_x < p.input_width && channel < p.input_channels;
+        tile[index] = valid ? input_data[(input_y * p.input_width + input_x) * p.input_channels + channel] : 0.0;
+    }
+    barrier();
+
+    const int x = first_x + int(gl_LocalInvocationID.y);
+    const int channel = first_channel + int(gl_LocalInvocationID.x);
+    if (x >= p.output_width || channel >= p.input_channels) return;
+    // Keep each output in the original row-major tap order.
+    float sums[tile_rows];
+    [[unroll]] for (int row = 0; row < tile_rows; ++row) sums[row] = 0.0;
+    [[unroll]] for (int ky = 0; ky < 5; ++ky) {
+        [[unroll]] for (int kx = 0; kx < 5; ++kx) {
+            const float w = weight_data[channel * 25 + ky * 5 + kx];
+            const int base = ((ky * halo_width + int(gl_LocalInvocationID.y) + kx) * tile_channels +
+                              int(gl_LocalInvocationID.x));
+            [[unroll]] for (int row = 0; row < tile_rows; ++row) {
+                sums[row] = fma(tile[base + row * halo_width * tile_channels], w, sums[row]);
+            }
+        }
+    }
+    const float bias = bias_data[channel];
+    [[unroll]] for (int row = 0; row < tile_rows; ++row) {
+        const int y = first_y + row;
+        if (y < p.output_height) {
+            output_data[(y * p.output_width + x) * p.input_channels + channel] = sums[row] + bias;
+        }
+    }
+}

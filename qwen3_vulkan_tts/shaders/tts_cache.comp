@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer Query { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { float v[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer KeyCache { uint keys[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer ValueCache { uint values[]; };
+layout(set = 0, binding = 5, std430) readonly buffer RoPE { float rotations[]; };
+layout(push_constant) uniform Params { uint batch; uint start; uint rope; } p;
+
+#include "tts_rope.glsl"
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint token = gl_WorkGroupID.y;
+    uint position = p.start + token;
+    if (p.rope != 0u && lane < 1024u) {
+        uint col = lane % 64u;
+        uint idx = token * 2048u + (lane / 64u) * 128u + col;
+        vec2 rotated = rotatePair(q[idx], q[idx + 64u], position, col);
+        q[idx] = rotated.x;
+        q[idx + 64u] = rotated.y;
+    }
+    if (lane < 256u) {
+        uint col = (lane % 32u) * 2u;
+        uint idx = token * 1024u + (lane / 32u) * 128u + col;
+        uint dest = (position * 1024u + (lane / 32u) * 128u + col) / 2u;
+        vec2 a = vec2(k[idx], k[idx + 64u]);
+        vec2 b = vec2(k[idx + 1u], k[idx + 65u]);
+        if (p.rope != 0u) {
+            a = rotatePair(a.x, a.y, position, col);
+            b = rotatePair(b.x, b.y, position, col + 1u);
+        }
+        keys[dest] = packHalf2x16(vec2(a.x, b.x));
+        keys[dest + 32u] = packHalf2x16(vec2(a.y, b.y));
+        values[dest] = packHalf2x16(vec2(v[idx], v[idx + 1u]));
+        values[dest + 32u] = packHalf2x16(vec2(v[idx + 64u], v[idx + 65u]));
+    }
+}

@@ -1,0 +1,37 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weight { float weight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint width; uint roundInput; uint halfVariance; } p;
+shared float partial[128];
+
+float fp16(float value) {
+    return unpackHalf2x16(packHalf2x16(vec2(value, 0.0))).x;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * p.width;
+    float sum = 0.0;
+    for (uint i = lane; i < p.width; i += 128u) {
+        float v = x[row + i];
+        if (p.roundInput != 0u) v = fp16(v);
+        float square = v * v;
+        sum += p.halfVariance != 0u ? fp16(square) : square;
+    }
+    partial[lane] = sum;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    float mean = partial[0] / float(p.width);
+    float scale = p.halfVariance != 0u ? fp16(inversesqrt(fp16(fp16(mean) + 1e-6))) : inversesqrt(mean + 1e-6);
+    for (uint i = lane; i < p.width; i += 128u) {
+        float v = x[row + i];
+        if (p.roundInput != 0u) v = fp16(v);
+        y[row + i] = fp16(fp16(v * scale) * weight[i]);
+    }
+}

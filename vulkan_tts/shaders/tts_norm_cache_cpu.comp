@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 0, std430) buffer Query { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { float v[]; };
+layout(set = 0, binding = 3, std430) readonly buffer QueryNorm { float qWeight[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyNorm { float kWeight[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer KeyCache { uint keys[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer ValueCache { uint values[]; };
+layout(set = 0, binding = 7, std430) readonly buffer RoPE { float rotations[]; };
+layout(push_constant) uniform Params { uint start; uint rope; } p;
+
+#include "tts_rope.glsl"
+
+const uint queryHeads = 16u;
+const uint keyHeads = 8u;
+const uint headSize = 128u;
+const uint halfHead = headSize / 2u;
+
+float norm(float x, float scale, float weight) {
+    return fp16(fp16(fp16(x) * scale) * weight);
+}
+
+void main() {
+    const uint subgroupSize = gl_SubgroupSize;
+    const uint subgroup = gl_WorkGroupID.x * (gl_WorkGroupSize.x / subgroupSize) + gl_SubgroupID;
+    if (subgroup >= queryHeads + keyHeads || (subgroupSize != 4u && subgroupSize != 8u)) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint token = gl_WorkGroupID.y;
+    const uint position = p.start + token;
+    const bool query = subgroup < queryHeads;
+    const uint head = query ? subgroup : subgroup - queryHeads;
+    const uint base = (token * (query ? queryHeads : keyHeads) + head) * headSize;
+
+    // Until the strides reach the subgroup width, each lane owns every addend.
+    const uint chunks = headSize / subgroupSize;
+    float square[32];
+    for (uint i = 0u; i < chunks; ++i) {
+        const uint col = lane + i * subgroupSize;
+        const float value = fp16(query ? q[base + col] : k[base + col]);
+        float sum = 0.0;
+        sum += value * value;
+        square[i] = sum;
+    }
+    for (uint stride = chunks / 2u; stride > 0u; stride >>= 1u) {
+        for (uint i = 0u; i < stride; ++i) square[i] += square[i + stride];
+    }
+    float total = square[0];
+    for (uint stride = subgroupSize / 2u; stride > 0u; stride >>= 1u) {
+        const float other = subgroupShuffleXor(total, stride);
+        if (lane < stride) total += other;
+    }
+    const float scale = inversesqrt(subgroupBroadcastFirst(total) / float(headSize) + 1e-6);
+
+    if (query) {
+        if (p.rope == 0u) {
+            for (uint col = lane; col < headSize; col += subgroupSize) {
+                q[base + col] = norm(q[base + col], scale, qWeight[col]);
+            }
+        } else {
+            for (uint col = lane; col < halfHead; col += subgroupSize) {
+                const float low = norm(q[base + col], scale, qWeight[col]);
+                const float high = norm(q[base + col + halfHead], scale, qWeight[col + halfHead]);
+                const vec2 rotated = rotatePair(low, high, position, col);
+                q[base + col] = rotated.x;
+                q[base + col + halfHead] = rotated.y;
+            }
+        }
+    } else {
+        for (uint pair = lane; pair < halfHead / 2u; pair += subgroupSize) {
+            const uint col = pair * 2u;
+            const uint dest = (position * keyHeads + head) * halfHead + pair;
+            vec2 a = vec2(norm(k[base + col], scale, kWeight[col]),
+                          norm(k[base + col + halfHead], scale, kWeight[col + halfHead]));
+            vec2 b = vec2(norm(k[base + col + 1u], scale, kWeight[col + 1u]),
+                          norm(k[base + col + halfHead + 1u], scale, kWeight[col + halfHead + 1u]));
+            if (p.rope != 0u) {
+                a = rotatePair(a.x, a.y, position, col);
+                b = rotatePair(b.x, b.y, position, col + 1u);
+            }
+            keys[dest] = packHalf2x16(vec2(a.x, b.x));
+            keys[dest + halfHead / 2u] = packHalf2x16(vec2(a.y, b.y));
+            values[dest] = packHalf2x16(vec2(v[base + col], v[base + col + 1u]));
+            values[dest + halfHead / 2u] = packHalf2x16(vec2(v[base + col + halfHead], v[base + col + halfHead + 1u]));
+        }
+    }
+}

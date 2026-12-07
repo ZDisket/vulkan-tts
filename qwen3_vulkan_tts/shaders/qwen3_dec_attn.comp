@@ -1,0 +1,63 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+// Causal sliding-window multi-head attention for Qwen3-TTS 12Hz pre_transformer:
+// heads = 16, head_dim = 64, window = 72, scale = 1 / sqrt(64) = 0.125.
+// 1 workgroup of 64 threads per (head, query_t).
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer QBuf { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KBuf { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer VBuf { float v[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { float outBuf[]; };
+layout(push_constant) uniform Parameters {
+    uint frames;
+    uint heads;
+    uint window;
+} p;
+
+shared float sDot[64];
+
+void main() {
+    const uint d = gl_LocalInvocationID.x; // 0..63
+    const uint head = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (head >= p.heads || t >= p.frames) return;
+
+    const uint stride = p.heads * 64u;
+    const uint qBase = t * stride + head * 64u;
+    const float qv = q[qBase + d] * 0.125;
+
+    const uint start = (t + 1u > p.window) ? (t + 1u - p.window) : 0u;
+    float runningMax = -3.402823e38;
+    float runningSum = 0.0;
+    float acc = 0.0;
+
+    for (uint j = start; j <= t; ++j) {
+        const uint kvBase = j * stride + head * 64u;
+        float prod = qv * k[kvBase + d];
+        sDot[d] = prod;
+        barrier();
+        if (d < 32u) sDot[d] += sDot[d + 32u];
+        barrier();
+        if (d < 16u) sDot[d] += sDot[d + 16u];
+        barrier();
+        if (d < 8u) sDot[d] += sDot[d + 8u];
+        barrier();
+        if (d < 4u) sDot[d] += sDot[d + 4u];
+        barrier();
+        if (d < 2u) sDot[d] += sDot[d + 2u];
+        barrier();
+        float score = sDot[0] + sDot[1];
+        barrier();
+
+        float newMax = max(runningMax, score);
+        float expOld = (j == start) ? 0.0 : exp(runningMax - newMax);
+        float expCur = exp(score - newMax);
+        runningSum = runningSum * expOld + expCur;
+        acc = acc * expOld + expCur * v[kvBase + d];
+        runningMax = newMax;
+    }
+
+    outBuf[qBase + d] = acc / runningSum;
+}

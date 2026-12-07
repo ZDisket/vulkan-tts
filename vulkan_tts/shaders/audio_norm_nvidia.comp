@@ -1,0 +1,23 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128u) in;
+layout(std430, binding = 0) buffer Data { vec4 data[]; };
+layout(std430, binding = 1) readonly buffer Weight { vec4 weight[]; };
+layout(std430, binding = 2) readonly buffer Bias { vec4 bias[]; };
+layout(push_constant) uniform Parameters { uint rows; uint width; uint row_stride; } p;
+
+void main() {
+    // One 32-lane warp per row of 128 channels (4 floats = 1 vec4 per lane). ZERO barriers!
+    const uint groupRow = (gl_WorkGroupID.y * p.row_stride + gl_WorkGroupID.x) * 4u + gl_SubgroupID;
+    if (groupRow >= p.rows) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint idx = groupRow * 32u + lane;
+    const vec4 v = data[idx];
+    const float sum = subgroupAdd((v.x + v.y) + (v.z + v.w));
+    const float mean = sum * (1.0 / 128.0);
+    const vec4 d = v - vec4(mean);
+    const float var = subgroupAdd(dot(d, d));
+    const float inv_std = inversesqrt(var * (1.0 / 128.0) + 1e-5);
+    data[idx] = fma(d * inv_std, weight[lane], bias[lane]);
+}

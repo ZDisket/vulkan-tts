@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define MOSS_CODEC_REUSE_GUARD
+#include "linear_core.glsl"
+
+layout(local_size_x = 128) in;
+
+void storeResult(uint row, uint sampleIndex, float accum) {
+    float sum = subgroupAdd(accum);
+    if (subgroupElect()) {
+        outputValue[sampleIndex * p.rows + row] = sum;
+        if ((floatBitsToUint(sum) & 0x7f800000u) == 0x7f800000u) {
+            atomicOr(exceptional, 1u);
+        }
+    }
+}
+
+void main() {
+    uint lanes = gl_SubgroupSize;
+    uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / lanes) + gl_SubgroupID;
+    if (row >= p.rows) return;
+    uint first = gl_WorkGroupID.y * 2u;
+    if (first + 1u == p.batch) {
+        storeResult(row, first, dotRow(row, first, gl_SubgroupInvocationID, lanes));
+        return;
+    }
+    uint weightBase = row * (p.cols / 2u);
+    uint inputBase = first * p.cols;
+    float accum0 = 0.0, accum1 = 0.0;
+    for (uint pair = gl_SubgroupInvocationID; pair < p.cols / 2u; pair += lanes) {
+        vec2 w = unpackHalf2x16(weight[weightBase + pair]);
+        uint column0 = inputBase + pair * 2u;
+        uint column1 = column0 + p.cols;
+        accum0 = fma(w.x, inputValue[column0], accum0);
+        accum0 = fma(w.y, inputValue[column0 + 1u], accum0);
+        accum1 = fma(w.x, inputValue[column1], accum1);
+        accum1 = fma(w.y, inputValue[column1 + 1u], accum1);
+    }
+    storeResult(row, first, accum0);
+    storeResult(row, first + 1u, accum1);
+}

@@ -1,0 +1,76 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "tts_sample_audio_inputs.glsl"
+
+shared uint maxima[4];
+shared uint nonfinite[4];
+shared uint selected[8];
+shared uint prediction;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) archived[p.slot * 1025u + 1024u] = logits[1024u];
+    uint candidates[8];
+    uint invalid = 0u;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint id = lane + 128u * i;
+        float raw = logits[id];
+        archived[p.slot * 1025u + id] = raw;
+        candidates[i] = rankKey(raw, id);
+        invalid |= uint(candidates[i] == 0u);
+    }
+    uint invalidGroup = subgroupOr(invalid);
+    if (subgroupElect()) nonfinite[gl_SubgroupID] = invalidGroup;
+
+    uint upper = 0xffffffffu;
+    uint k = sampling.topK;
+    for (uint rank = 0u; rank < k; ++rank) {
+        uint best = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            if (candidates[i] < upper) best = max(best, candidates[i]);
+        }
+        uint group = subgroupMax(best);
+        if (subgroupElect()) maxima[gl_SubgroupID] = group;
+        barrier();
+        if (lane == 0u) selected[rank] = max(max(maxima[0], maxima[1]), max(maxima[2], maxima[3]));
+        barrier();
+        upper = selected[rank];
+    }
+
+    if (lane == 0u) {
+        uint token = 0xffffffffu;
+        if ((nonfinite[0] | nonfinite[1] | nonfinite[2] | nonfinite[3]) == 0u) {
+            float weights[8];
+            float peak = halfRound(logits[1023u - (selected[0] & 1023u)]);
+            float temperature = sampling.temperature;
+            float total = 0.0;
+            for (uint rank = 0u; rank < k; ++rank) {
+                uint id = 1023u - (selected[rank] & 1023u);
+                weights[rank] = exp((halfRound(logits[id]) - peak) / temperature);
+                total += weights[rank];
+            }
+            float cutoff = sampling.topP * total;
+            float mass = 0.0;
+            uint kept = 0u;
+            do { mass += weights[kept++]; }
+            while (kept < k && mass < cutoff);
+            // The exact 53-bit numerator arrived from the host as two words.
+            uvec2 draw = sampling.draws[p.slot];
+            float randomValue = float(draw.y) * exp2(-21.0) + float(draw.x) * exp2(-53.0);
+            float remaining = randomValue * mass;
+            uint rank = 0u;
+            for (; rank + 1u < kept; ++rank) {
+                remaining -= weights[rank];
+                if (remaining < 0.0) break;
+            }
+            token = 1023u - (selected[rank] & 1023u);
+        }
+        tokens[p.slot] = token;
+        prediction = token < 1024u ? token : 0u;
+    }
+    barrier();
+    if (p.width == 0u) return;
+    uint token = prediction;
+#include "tts_audio_feedback.glsl"
+}

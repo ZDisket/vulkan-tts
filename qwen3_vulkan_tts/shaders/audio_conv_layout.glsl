@@ -1,0 +1,25 @@
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters {
+    int input_first_y;
+    int input_height;
+    int input_width;
+    int input_channels;
+    int output_first_y;
+    int output_height;
+    int output_width;
+    int output_channels;
+    int kernel_y;
+    int kernel_x;
+    int stride_y;
+    int stride_x;
+    int pad_y;
+    int pad_x;
+    int dilation_y;
+    int dilation_x;
+    int transpose;
+    int depthwise;
+    int activation;
+} p;

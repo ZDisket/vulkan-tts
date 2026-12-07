@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "audio_gelu.glsl"
+
+layout(local_size_x = 64) in;
+#include "audio_conv_layout.glsl"
+void main() {
+    int stepX = p.stride_x;
+    int phase = int(gl_WorkGroupID.z);
+    int phaseX = phase % stepX;
+    int phaseY = phase / stepX;
+    int sitesWide = (p.output_width + stepX - 1) / stepX;
+    int site = int(gl_GlobalInvocationID.x);
+    int oy = (site / sitesWide) * p.stride_y + phaseY;
+    int ox = (site % sitesWide) * stepX + phaseX;
+    if (oy >= p.output_height || ox >= p.output_width) return;
+    int tapX = (phaseX + p.pad_x) % stepX;
+    int tapY = (phaseY + p.output_first_y + p.pad_y) % p.stride_y;
+    int outputStride = p.kernel_x * p.kernel_y * p.input_channels;
+    vec2 sums = vec2(0.0);
+    for (int ky = tapY; ky < p.kernel_y; ky += p.stride_y) {
+        int y = (oy + p.output_first_y + p.pad_y - ky) / p.stride_y - p.input_first_y;
+        for (int kx = tapX; kx < p.kernel_x; kx += stepX) {
+            int x = (ox + p.pad_x - kx) / stepX;
+            bool inside = x >= 0 && x < p.input_width && y >= 0 && y < p.input_height;
+            int first = (y * p.input_width + x) * p.input_channels;
+            int weight = (ky * p.kernel_x + kx) * p.input_channels;
+            for (int c = 0; c < p.input_channels; ++c) {
+                float sampleValue = inside ? input_data[first + c] : 0.0;
+                vec2 w = vec2(weight_data[weight + c], weight_data[outputStride + weight + c]);
+                sums = fma(vec2(sampleValue), w, sums);
+            }
+        }
+    }
+    sums += vec2(bias_data[0], bias_data[1]);
+    int target = 2 * (oy * p.output_width + ox);
+    output_data[target] = p.activation != 0 ? gelu(sums.x) : sums.x;
+    output_data[target + 1] = p.activation != 0 ? gelu(sums.y) : sums.y;
+}

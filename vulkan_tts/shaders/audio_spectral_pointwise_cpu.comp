@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "audio_gelu.glsl"
+
+layout(local_size_x = 16, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer InputData { vec4 input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { vec4 weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { vec4 bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { vec4 output_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint in_width; uint out_width; uint activation; } p;
+shared float input_tile[32][33];
+shared float weight_tile[32][65];
+
+void main() {
+    const uint first_row = gl_WorkGroupID.y * 32u;
+    const uint first_channel = gl_WorkGroupID.x * 64u;
+    const uint channel = gl_LocalInvocationID.x * 4u;
+    const uint row_lane = gl_LocalInvocationID.y;
+    const uint lane = gl_LocalInvocationIndex;
+    vec4 sums[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) sums[i] = vec4(0.0);
+    for (uint start = 0u; start < p.in_width; start += 32u) {
+        [[unroll]] for (uint i = lane; i < 512u; i += 64u) {
+            const uint tile_channel = i / 8u;
+            const uint k = (i % 8u) * 4u;
+            const vec4 weights = weight_data[((first_channel + tile_channel) * p.in_width + start + k) / 4u];
+            weight_tile[k][tile_channel] = weights.x;
+            weight_tile[k + 1u][tile_channel] = weights.y;
+            weight_tile[k + 2u][tile_channel] = weights.z;
+            weight_tile[k + 3u][tile_channel] = weights.w;
+        }
+        [[unroll]] for (uint i = lane; i < 256u; i += 64u) {
+            const uint tile_row = i / 8u;
+            const uint k = (i % 8u) * 4u;
+            const uint row = first_row + tile_row;
+            const vec4 values = row < p.rows ? input_data[(row * p.in_width + start + k) / 4u] : vec4(0.0);
+            input_tile[k][tile_row] = values.x;
+            input_tile[k + 1u][tile_row] = values.y;
+            input_tile[k + 2u][tile_row] = values.z;
+            input_tile[k + 3u][tile_row] = values.w;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < 32u; ++k) {
+            const vec4 weights = vec4(weight_tile[k][channel], weight_tile[k][channel + 1u],
+                                      weight_tile[k][channel + 2u], weight_tile[k][channel + 3u]);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                const float value = input_tile[k][row_lane + i * 4u];
+                sums[i] = fma(vec4(value), weights, sums[i]);
+            }
+        }
+        barrier();
+    }
+    const vec4 bias = bias_data[(first_channel + channel) / 4u];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint row = first_row + row_lane + i * 4u;
+        if (row < p.rows) {
+            vec4 result = sums[i] + bias;
+            if (p.activation != 0u)
+                result = vec4(gelu(result.x), gelu(result.y), gelu(result.z), gelu(result.w));
+            output_data[(row * p.out_width + first_channel + channel) / 4u] = result;
+        }
+    }
+}

@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define MOSS_GEMV_PACK 2
+#include "linear_nvidia_b2.glsl"

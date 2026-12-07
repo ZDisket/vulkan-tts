@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MOSS_FINITE_WINNER 1
+#include "tts_greedy_audio.glsl"

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "matmul_core.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint tile = 16u;
+shared float matrixTile[16][16];
+shared float inputTile[16][16];
+
+void main() {
+    uint sampleBase = gl_WorkGroupID.y * tile;
+    uint rowBase = gl_WorkGroupID.x * tile;
+    uint rowIndex = gl_LocalInvocationID.x;
+    uint sampleIndex = gl_LocalInvocationID.y;
+    vec4 sum = vec4(0.0);
+    for (uint start = 0u; start < p.cols; start += tile) {
+        for (uint offset = gl_LocalInvocationIndex; offset < tile * tile; offset += 64u) {
+            uint tileRow = offset / tile;
+            uint k = offset % tile;
+            uint item = sampleBase + tileRow;
+            uint column = start + k;
+            matrixTile[tileRow][k] = loadWeight(rowBase + tileRow, column);
+            inputTile[tileRow][k] = (item < p.batch && column < p.cols)
+                ? inputValue[item * p.cols + column] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < tile; ++k) {
+            vec2 x = vec2(inputTile[sampleIndex][k], inputTile[sampleIndex + 8u][k]);
+            float w0 = matrixTile[rowIndex][k];
+            float w1 = matrixTile[rowIndex + 8u][k];
+            sum = fma(x.xxyy, vec4(w0, w1, w0, w1), sum);
+        }
+        barrier();
+    }
+    storeOutput(rowBase + rowIndex, sampleBase + sampleIndex, sum.x);
+    storeOutput(rowBase + rowIndex + 8u, sampleBase + sampleIndex, sum.y);
+    storeOutput(rowBase + rowIndex, sampleBase + sampleIndex + 8u, sum.z);
+    storeOutput(rowBase + rowIndex + 8u, sampleBase + sampleIndex + 8u, sum.w);
+}

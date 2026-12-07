@@ -1,0 +1,95 @@
+#version 450
+
+// Preserve the software path's sum of squares in ascending pixel order.
+// Distinct channels are independent. Each later tile continues the old sum.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) buffer SumData { float sum_data[]; };
+layout(push_constant) uniform Parameters { uint width; uint start; uint end; uint reset; uint prefetch; } p;
+
+const uint channels_per_group = 4;
+#ifdef MOSS_ORDERED_GRN_VEC4
+// Vulkan permits both read-only storage-buffer views of the same binding.
+layout(std430, binding = 0) readonly buffer PackedInput { vec4 packed_input[]; };
+const uint vector_rows_per_load = 256u;
+shared vec4 vector_squares[vector_rows_per_load];
+#endif
+const uint rows_per_load = 128;
+const uint samples_per_load = channels_per_group * rows_per_load;
+shared float squares[samples_per_load];
+
+void serial_sum() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.width) return;
+    precise float sum = p.reset != 0u ? 0.0 : sum_data[c];
+    for (uint row = p.start; row < p.end; ++row) {
+        float value = input_data[row * p.width + c];
+        sum += value * value;
+    }
+    sum_data[c] = sum;
+}
+
+#ifdef MOSS_ORDERED_GRN_VEC4
+void vector_sum() {
+    const uint column = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationIndex;
+    const uint columns = p.width / channels_per_group;
+    if (column >= columns) return;
+    const uint c = column * channels_per_group + lane;
+    precise float sum = 0.0;
+    if (lane < channels_per_group && p.reset == 0u) sum = sum_data[c];
+    for (uint start = p.start; start < p.end; start += vector_rows_per_load) {
+        const uint count = min(vector_rows_per_load, p.end - start);
+        for (uint row = lane; row < count; row += gl_WorkGroupSize.x) {
+            const vec4 value = packed_input[(start + row) * columns + column];
+            precise vec4 square = value * value;
+            vector_squares[row] = square;
+        }
+        barrier();
+        if (lane < channels_per_group) {
+            for (uint row = 0; row < count; ++row) sum += vector_squares[row][lane];
+        }
+        barrier();
+    }
+    if (lane < channels_per_group) sum_data[c] = sum;
+}
+#endif
+
+void main() {
+    if (p.prefetch == 0) {
+        serial_sum();
+        return;
+    }
+#ifdef MOSS_ORDERED_GRN_VEC4
+    if (p.width % channels_per_group == 0) {
+        vector_sum();
+        return;
+    }
+#endif
+
+    // Threads cooperatively fetch each strip. One lane per channel visits
+    // the squared values in the same order as the scalar implementation.
+    const uint first_channel = gl_WorkGroupID.x * channels_per_group;
+    const uint lane = gl_LocalInvocationIndex;
+    const uint reduction_channel = first_channel + lane;
+    const bool sum_lane = lane < channels_per_group && reduction_channel < p.width;
+    precise float sum = 0.0;
+    if (sum_lane && p.reset == 0u) sum = sum_data[reduction_channel];
+    for (uint start = p.start; start < p.end; start += rows_per_load) {
+        const uint rows = min(rows_per_load, p.end - start);
+        for (uint i = lane; i < samples_per_load; i += gl_WorkGroupSize.x) {
+            const uint row = i / channels_per_group;
+            const uint channel = first_channel + i % channels_per_group;
+            float value = row < rows && channel < p.width
+                              ? input_data[(start + row) * p.width + channel] : 0.0;
+            precise float square = value * value;
+            squares[i] = square;
+        }
+        barrier();
+        if (sum_lane) {
+            for (uint row = 0; row < rows; ++row) sum += squares[row * channels_per_group + lane];
+        }
+        barrier();
+    }
+    if (sum_lane) sum_data[reduction_channel] = sum;
+}

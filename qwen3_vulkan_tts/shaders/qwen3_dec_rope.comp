@@ -1,0 +1,32 @@
+#version 450
+
+// Applies 1D RoPE in-place to Q and K of shape [T, heads, headDim=64] (half-split).
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) buffer QBuf { float q[]; };
+layout(set = 0, binding = 1, std430) buffer KBuf { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer RopeBuf { float rope[]; };
+layout(push_constant) uniform Parameters {
+    uint frames;
+    uint heads;
+} p;
+
+void main() {
+    const uint d = gl_LocalInvocationID.x; // 0..31 (half of head_dim=64)
+    const uint head = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    if (head >= p.heads || t >= p.frames) return;
+
+    const float c = rope[t * 64u + d];
+    const float s = rope[t * 64u + 32u + d];
+    const uint base = (t * p.heads + head) * 64u;
+
+    const float q0 = q[base + d];
+    const float q1 = q[base + 32u + d];
+    q[base + d] = q0 * c - q1 * s;
+    q[base + 32u + d] = q1 * c + q0 * s;
+
+    const float k0 = k[base + d];
+    const float k1 = k[base + 32u + d];
+    k[base + d] = k0 * c - k1 * s;
+    k[base + 32u + d] = k1 * c + k0 * s;
+}

@@ -1,0 +1,8 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define MOSS_ROWS 32
+#define MOSS_BATCH 32
+#define MOSS_INNER 64
+#include "matmul_nvidia_vec_core.glsl"

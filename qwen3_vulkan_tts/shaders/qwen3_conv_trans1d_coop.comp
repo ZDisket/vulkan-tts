@@ -1,0 +1,122 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Tensor Core (VK_KHR_cooperative_matrix) Causal ConvTranspose1d: [Tin, Cin] -> [Tin * stride, Cout]
+// Weight layout: [Cout, K, Cin]. Requires cin % 32 == 0.
+// Workgroup (128 = 4 warps) computes 64 Cout (x) x 64 input frames (y) for phase = gl_WorkGroupID.z.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { vec4 x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { vec4 w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BBuf { float b[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { float y[]; };
+
+layout(push_constant) uniform Parameters {
+    uint Tin;
+    uint cin;
+    uint cout;
+    uint kernel;
+    uint stride;
+    uint qOffset;
+} p;
+
+const uint S_STRIDE = 40u;
+shared float16_t sX[64u * S_STRIDE];
+shared float16_t sW[64u * S_STRIDE];
+shared float sC[4u * 256u];
+
+void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc,
+                uint tileQ, uint tileCo, uint phase, uint cBase, uint laneId) {
+    coopMatStore(acc, sC, cBase, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        uint e = laneId + i * 32u;
+        uint gq = tileQ + (e >> 4u);
+        uint gco = tileCo + (e & 15u);
+        if (gq < p.Tin && gco < p.cout) {
+            uint tout = gq * p.stride + phase;
+            y[tout * p.cout + gco] = sC[cBase + e] + b[gco];
+        }
+    }
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint warpId = tid >> 5u;
+    const uint laneId = tid & 31u;
+    const uint warpM = (warpId >> 1u) * 32u;
+    const uint warpN = (warpId & 1u) * 32u;
+
+    const uint coBase = gl_WorkGroupID.x * 64u;
+    const uint qBase = p.qOffset + gl_WorkGroupID.y * 64u;
+    const uint phase = gl_WorkGroupID.z;
+
+    const uint cin4 = p.cin >> 2u;
+    const uint taps = p.kernel / p.stride;
+    const uint wStrideCo4 = p.kernel * cin4;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = c00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c10 = c00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c11 = c00;
+
+    for (uint m = 0u; m < taps; ++m) {
+        const uint ki = phase + m * p.stride;
+        const uint wKiOff4 = ki * cin4;
+        for (uint ciBase = 0u; ciBase < p.cin; ciBase += 32u) {
+            const uint ciBase4 = ciBase >> 2u;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uint idx = tid + i * 128u;
+                uint row = idx >> 3u;
+                uint col4 = idx & 7u;
+                uint kOff = col4 << 2u;
+
+                int tin = int(qBase + row) - int(m);
+                f16vec4 xv = (tin >= 0 && uint(tin) < p.Tin)
+                                 ? f16vec4(x[uint(tin) * cin4 + ciBase4 + col4])
+                                 : f16vec4(0.0);
+                uint xOff = row * S_STRIDE + kOff;
+                sX[xOff + 0u] = xv.x;
+                sX[xOff + 1u] = xv.y;
+                sX[xOff + 2u] = xv.z;
+                sX[xOff + 3u] = xv.w;
+
+                uint co = coBase + row;
+                f16vec4 wv = (co < p.cout)
+                                 ? f16vec4(w[co * wStrideCo4 + wKiOff4 + ciBase4 + col4])
+                                 : f16vec4(0.0);
+                uint wOff = row * S_STRIDE + kOff;
+                sW[wOff + 0u] = wv.x;
+                sW[wOff + 1u] = wv.y;
+                sW[wOff + 2u] = wv.z;
+                sW[wOff + 3u] = wv.w;
+            }
+            barrier();
+
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+                coopMatLoad(a0, sX, (warpM + 0u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, sX, (warpM + 16u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, sW, (warpN + 0u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, sW, (warpN + 16u) * S_STRIDE + ks, S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                c00 = coopMatMulAdd(a0, b0, c00);
+                c01 = coopMatMulAdd(a0, b1, c01);
+                c10 = coopMatMulAdd(a1, b0, c10);
+                c11 = coopMatMulAdd(a1, b1, c11);
+            }
+            barrier();
+        }
+    }
+
+    const uint cBase = warpId * 256u;
+    store_tile(c00, qBase + warpM + 0u,  coBase + warpN + 0u,  phase, cBase, laneId);
+    store_tile(c01, qBase + warpM + 0u,  coBase + warpN + 16u, phase, cBase, laneId);
+    store_tile(c10, qBase + warpM + 16u, coBase + warpN + 0u,  phase, cBase, laneId);
+    store_tile(c11, qBase + warpM + 16u, coBase + warpN + 16u, phase, cBase, laneId);
+}

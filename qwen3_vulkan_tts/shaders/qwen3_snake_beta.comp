@@ -1,0 +1,21 @@
+#version 450
+
+// SnakeBeta activation: y = x + sin^2(x * alphaExp) * invBeta
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer AlphaExp { float alphaExp[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InvBeta { float invBeta[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint total;
+    uint channels;
+} p;
+
+void main() {
+    const uint idx = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (idx >= p.total) return;
+    const uint c = idx % p.channels;
+    const float v = x[idx];
+    const float s = sin(v * alphaExp[c]);
+    y[idx] = fma(s * s, invBeta[c], v);
+}

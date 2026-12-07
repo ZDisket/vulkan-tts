@@ -1,0 +1,40 @@
+# Build artifacts
+build/
+**/build/
+*.spv
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.exe
+
+# Exported model weights & audio outputs
+assets/
+**/assets/
+**/assets_*/
+*.bin
+*.safetensors
+*.pth
+*.pt
+*.ckpt
+*.wav
+*.flac
+*.mp3
+*.npy
+*.npz
+
+# Python & notebooks
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+.gradio/
+
+# Training logs & data
+logs/
+wandb/
+qwen3_sft/data/
+qwen3_sft/runs/

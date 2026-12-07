@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#define APPLY_GRN_AFFINE 1
+#define APPLY_RESIDUAL_SCALE 1
+#include "audio_spectral_64x64.glsl"

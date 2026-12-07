@@ -1,0 +1,16 @@
+#version 450
+
+layout(local_size_x = 128u) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float src[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Alpha { float alpha[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Output { float dst[]; };
+layout(push_constant) uniform Parameters { uint count; uint channels; } p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    const float a = alpha[idx % p.channels];
+    const float v = src[idx];
+    const float s = sin(a * v);
+    dst[idx] = v + (s * s) / (a + 1e-9);
+}

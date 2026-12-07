@@ -1,0 +1,18 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer UpdateData { float update_data[]; };
+layout(std430, binding = 1) readonly buffer ResidualData { float residual_data[]; };
+layout(std430, binding = 2) readonly buffer ScaleData { float scale_data[]; };
+layout(std430, binding = 3) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 4) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters { uint count; uint width; uint group_stride; uint add_bias; } p;
+
+void main() {
+    uint index = ((gl_WorkGroupID.y * p.group_stride) + gl_WorkGroupID.x) * 128 + gl_LocalInvocationID.x;
+    if (index >= p.count) return;
+    uint c = index % p.width;
+    float value = fma(update_data[index], scale_data[c], residual_data[index]);
+    if (p.add_bias != 0) value += bias_data[c];
+    output_data[index] = value;
+}

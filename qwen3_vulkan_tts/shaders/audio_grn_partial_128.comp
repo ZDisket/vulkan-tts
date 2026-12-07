@@ -1,0 +1,32 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) writeonly buffer PartialData { float partial_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint width; } p;
+shared float sums[8][32];
+
+void main() {
+    uint x = gl_LocalInvocationID.x;
+    uint y = gl_LocalInvocationID.y;
+    uint c = gl_WorkGroupID.x * 32 + x;
+    uint start = gl_WorkGroupID.y * 128;
+    uint end = min(start + 128, p.rows);
+    // Maintain both original partial accumulators and the original eight-term sum.
+    for (uint lane = y; lane < 8; lane += 4) {
+        float sum = 0.0;
+        if (c < p.width) {
+            for (uint row = start + lane; row < end; row += 8) {
+                float value = input_data[row * p.width + c];
+                sum = fma(value, value, sum);
+            }
+        }
+        sums[lane][x] = sum;
+    }
+    barrier();
+    if (y == 0 && c < p.width) {
+        float sum = 0.0;
+        for (uint i = 0; i < 8; ++i) sum += sums[i][x];
+        partial_data[gl_WorkGroupID.y * p.width + c] = sum;
+    }
+}

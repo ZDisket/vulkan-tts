@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "linear_core.glsl"
+
+layout(local_size_x = 128) in;
+
+void main() {
+    uint subgroups = gl_WorkGroupSize.x / gl_SubgroupSize;
+    uint row = gl_WorkGroupID.x * subgroups + gl_SubgroupID;
+    if (row >= p.rows) {
+        return;
+    }
+    uint sampleIndex = gl_WorkGroupID.y;
+    float sum = subgroupAdd(dotRow(row, sampleIndex, gl_SubgroupInvocationID, gl_SubgroupSize));
+    if (subgroupElect()) {
+        outputValue[sampleIndex * p.rows + row] = sum * (p.format == 2u ? scale[row] : 1.0);
+    }
+}

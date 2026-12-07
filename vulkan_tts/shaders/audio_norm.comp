@@ -1,0 +1,39 @@
+#version 450
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint width; uint row_stride; } p;
+shared float sums[32];
+
+float reduce_sum(float value, uint lane) {
+    sums[lane] = value;
+    barrier();
+    for (uint j = 16; j > 0; j >>= 1) {
+        if (lane < j) sums[lane] += sums[lane + j];
+        barrier();
+    }
+    value = sums[0];
+    barrier();
+    return value;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y * p.row_stride + gl_WorkGroupID.x;
+    if (row >= p.rows) return;
+    uint offset = row * p.width;
+    float local_sum = 0.0;
+    for (uint c = lane; c < p.width; c += 32) local_sum += input_data[offset + c];
+    float mean = reduce_sum(local_sum, lane) / float(p.width);
+    float local_var = 0.0;
+    for (uint c = lane; c < p.width; c += 32) {
+        float value = input_data[offset + c] - mean;
+        local_var = fma(value, value, local_var);
+    }
+    float inv_std = inversesqrt(reduce_sum(local_var, lane) / float(p.width) + 1e-5);
+    for (uint c = lane; c < p.width; c += 32)
+        output_data[offset + c] = fma((input_data[offset + c] - mean) * inv_std, weight_data[c], bias_data[c]);
+}

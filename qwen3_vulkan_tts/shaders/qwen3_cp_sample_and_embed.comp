@@ -1,0 +1,222 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fast register-resident GPU sampler + embedding feedback + next-Talker-frame accumulator
+// for Qwen3-TTS Code Predictor (vocab = 2048, hidden = 1024).
+// Uses contiguous 8-element blocks per thread, double-buffered warp sums, early-exit
+// top-K / top-p binary search, and O(log N) parallel CDF prefix scan (zero 2048-elem serial scan!).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1, std430) readonly buffer EmbedData { uint embedWords[]; };
+layout(set = 0, binding = 2, std430) readonly buffer EmbedScales { float embedScales[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Draws {
+    float temperature;
+    float topP;
+    uint topK;
+    uint pad0;
+    float uniformDraws[15];
+} d;
+layout(set = 0, binding = 4, std430) buffer Tokens { uint tokens[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer CpNext { float cpNext[]; };
+layout(set = 0, binding = 6, std430) buffer TalkerAccum { float talkerAccum[]; };
+layout(push_constant) uniform Parameters {
+    uint step;       // 0..14 (writes tokens[step + 1])
+    uint hidden;     // 1024
+    uint format;     // 0 = F16, 1 = F32, 2 = I8
+    uint writeCpIn;  // 1 for steps 0..13, 0 for step 14
+} p;
+
+const uint VOCAB = 2048u;
+
+shared float sWarpF[2][8];
+shared uint sWarpU[2][8];
+shared float sWarpMin[8];
+shared uint sWarpIdx[8];
+shared uint chosenToken;
+
+float loadEmbed(uint row, uint col) {
+    if (p.format == 0u) {
+        uint idx = row * p.hidden + col;
+        vec2 pair = unpackHalf2x16(embedWords[idx >> 1u]);
+        return (idx & 1u) == 0u ? pair.x : pair.y;
+    } else if (p.format == 2u) {
+        uint idx = row * p.hidden + col;
+        int q = bitfieldExtract(int(embedWords[idx >> 2u]), int((idx & 3u) * 8u), 8);
+        return float(q) * embedScales[row];
+    } else {
+        return uintBitsToFloat(embedWords[row * p.hidden + col]);
+    }
+}
+
+uint blockSumUint(uint v, uint slot) {
+    uint ws = subgroupAdd(v);
+    if (subgroupElect()) sWarpU[slot][gl_SubgroupID] = ws;
+    barrier();
+    uint total = 0u;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += sWarpU[slot][i];
+    return total;
+}
+
+float blockSumFloat(float v, uint slot) {
+    float ws = subgroupAdd(v);
+    if (subgroupElect()) sWarpF[slot][gl_SubgroupID] = ws;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) total += sWarpF[slot][i];
+    return total;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const float temp = d.temperature;
+    const uint baseIdx = tid * 8u;
+
+    // Load 8 contiguous logits per thread into registers.
+    float lv[8];
+    float bestV = -3.402823e38;
+    float minV = 3.402823e38;
+    uint bestI = baseIdx;
+    for (uint j = 0u; j < 8u; ++j) {
+        float v = logits[baseIdx + j];
+        lv[j] = v;
+        if (v > bestV) {
+            bestV = v;
+            bestI = baseIdx + j;
+        }
+        if (v < minV) minV = v;
+    }
+
+    // Warp-level max & min reduction
+    float wMax = subgroupMax(bestV);
+    float wMin = subgroupMin(minV);
+    // Find lowest index in warp achieving wMax
+    uint wBestI = subgroupMin(bestV == wMax ? bestI : 0xffffffffu);
+    if (subgroupElect()) {
+        sWarpF[0][gl_SubgroupID] = wMax;
+        sWarpMin[gl_SubgroupID] = wMin;
+        sWarpIdx[gl_SubgroupID] = wBestI;
+    }
+    barrier();
+
+    float gMax = -3.402823e38;
+    float gMin = 3.402823e38;
+    uint gBestI = 0u;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+        float mv = sWarpF[0][i];
+        uint mi = sWarpIdx[i];
+        if (mv > gMax || (mv == gMax && mi < gBestI)) {
+            gMax = mv;
+            gBestI = mi;
+        }
+        gMin = min(gMin, sWarpMin[i]);
+    }
+
+    if (temp <= 0.0 || d.topK == 1u) {
+        if (tid == 0u) {
+            chosenToken = gBestI;
+            tokens[p.step + 1u] = gBestI;
+        }
+    } else {
+        // Optional exact top-K cutoff via register-resident binary search with early exit.
+        float kThresh = gMin - 1.0;
+        if (d.topK > 0u && d.topK < VOCAB) {
+            float lo = gMin;
+            float hi = gMax;
+            for (uint iter = 0u; iter < 16u; ++iter) {
+                float mid = 0.5 * (lo + hi);
+                uint cnt = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    if (lv[j] >= mid) ++cnt;
+                }
+                uint totalGe = blockSumUint(cnt, iter & 1u);
+                if (totalGe == d.topK) {
+                    lo = mid;
+                    break;
+                }
+                if (totalGe > d.topK) lo = mid;
+                else hi = mid;
+            }
+            kThresh = lo;
+        }
+
+        const float invT = 1.0 / temp;
+        float localSum = 0.0;
+        for (uint j = 0u; j < 8u; ++j) {
+            float w = (lv[j] >= kThresh) ? exp((lv[j] - gMax) * invT) : 0.0;
+            lv[j] = w;
+            localSum += w;
+        }
+
+        // Optional top-p nucleus cutoff via register-resident binary search (zero shared sWeights!).
+        if (d.topP < 0.9999) {
+            float totalAll = blockSumFloat(localSum, 1u);
+            float lo = 0.0;
+            float hi = 1.0;
+            const float target = d.topP * totalAll;
+            for (uint iter = 0u; iter < 14u; ++iter) {
+                float mid = 0.5 * (lo + hi);
+                float part = 0.0;
+                for (uint j = 0u; j < 8u; ++j) {
+                    if (lv[j] >= mid) part += lv[j];
+                }
+                float partSum = blockSumFloat(part, iter & 1u);
+                if (partSum >= target) lo = mid;
+                else hi = mid;
+            }
+            localSum = 0.0;
+            for (uint j = 0u; j < 8u; ++j) {
+                float w = (lv[j] >= lo) ? lv[j] : 0.0;
+                lv[j] = w;
+                localSum += w;
+            }
+        }
+
+        // Parallel O(1)-depth CDF prefix sum across all 256 threads (replaces 2048-step serial scan!).
+        float warpInc = subgroupInclusiveAdd(localSum);
+        float warpExcl = warpInc - localSum;
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+            sWarpF[1][gl_SubgroupID] = warpInc;
+        }
+        if (tid == 0u) {
+            chosenToken = 0xffffffffu;
+        }
+        barrier();
+
+        float warpOffset = 0.0;
+        float total = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+            if (w < gl_SubgroupID) warpOffset += sWarpF[1][w];
+            total += sWarpF[1][w];
+        }
+
+        float u = clamp(d.uniformDraws[p.step], 0.0, 0.9999999) * total;
+        float myStart = warpOffset + warpExcl;
+        float myEnd = myStart + localSum;
+        if (localSum > 0.0 && u >= myStart && u < myEnd) {
+            float acc = myStart;
+            uint picked = baseIdx;
+            for (uint j = 0u; j < 8u; ++j) {
+                if (lv[j] > 0.0) {
+                    picked = baseIdx + j;
+                    acc += lv[j];
+                    if (acc > u) break;
+                }
+            }
+            chosenToken = picked;
+            tokens[p.step + 1u] = picked;
+        }
+        barrier();
+        if (tid == 0u && chosenToken == 0xffffffffu) {
+            chosenToken = gBestI;
+            tokens[p.step + 1u] = gBestI;
+        }
+    }
+    barrier();
+
+    const uint tok = chosenToken;
+    for (uint col = tid; col < p.hidden; col += 256u) {
+        float e = loadEmbed(tok, col);
+        if (p.writeCpIn != 0u) cpNext[col] = e;
+        talkerAccum[col] += e;
+    }
+}

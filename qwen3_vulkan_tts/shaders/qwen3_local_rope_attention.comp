@@ -1,0 +1,146 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+// Fast fused Q/K RMSNorm + 1D RoPE + KV Cache write + Causal Attention for Code Predictor (visible <= 16).
+// Uses subgroup reductions + parallel warp-0 softmax (zero serial thread-0 exp loop, zero dead q[] writes).
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Query { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { float v[]; };
+layout(set = 0, binding = 3, std430) readonly buffer QueryNorm { float qWeight[]; };
+layout(set = 0, binding = 4, std430) readonly buffer KeyNorm { float kWeight[]; };
+layout(set = 0, binding = 5, std430) buffer KeyCache { uint keys[]; };
+layout(set = 0, binding = 6, std430) buffer ValueCache { uint values[]; };
+layout(set = 0, binding = 7, std430) readonly buffer Rotary { float rope[]; };
+layout(set = 0, binding = 8, std430) writeonly buffer Output { float outputValues[]; };
+layout(push_constant) uniform Parameters { uint start; } p;
+
+shared float warpQ[4];
+shared float warpK[4];
+shared float normalizedQ[128];
+shared float normalizedK[128];
+shared float query[128];
+shared uint currentKey[64];
+shared uint currentValue[64];
+shared float probabilities[16];
+
+float accumulateDot(float sum, uint word, uint pair) {
+    vec2 value = unpackHalf2x16(word);
+    sum = fma(query[pair * 2u], value.x, sum);
+    return fma(query[pair * 2u + 1u], value.y, sum);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint qIndex = head * 128u + lane;
+    const uint keyHead = (head >> 1u) * 64u;
+    const uint visible = p.start + 1u;
+
+    const float qx = q[qIndex];
+    const float kx = k[(head >> 1u) * 128u + lane];
+    const float wq = subgroupAdd(qx * qx);
+    const float wk = subgroupAdd(kx * kx);
+    if (subgroupElect()) {
+        warpQ[gl_SubgroupID] = wq;
+        warpK[gl_SubgroupID] = wk;
+    }
+    barrier();
+
+    const float sumQ = (warpQ[0] + warpQ[1]) + (warpQ[2] + warpQ[3]);
+    const float sumK = (warpK[0] + warpK[1]) + (warpK[2] + warpK[3]);
+    const float scaleQ = inversesqrt(sumQ / 128.0 + 1e-6);
+    const float scaleK = inversesqrt(sumK / 128.0 + 1e-6);
+    normalizedQ[lane] = qx * scaleQ * qWeight[lane];
+    normalizedK[lane] = kx * scaleK * kWeight[lane];
+    barrier();
+
+    // Apply standard 1D RoPE (half-split: [0..63] paired with [64..127])
+    if (lane < 64u) {
+        const uint rBase = p.start * 128u;
+        const float c = rope[rBase + lane];
+        const float s = rope[rBase + 64u + lane];
+
+        const float q0 = normalizedQ[lane];
+        const float q1 = normalizedQ[lane + 64u];
+        query[lane] = q0 * c - q1 * s;
+        query[lane + 64u] = q1 * c + q0 * s;
+
+        const float k0 = normalizedK[lane];
+        const float k1 = normalizedK[lane + 64u];
+        normalizedK[lane] = k0 * c - k1 * s;
+        normalizedK[lane + 64u] = k1 * c + k0 * s;
+    }
+    barrier();
+
+    if (lane < 64u) {
+        const uint valueIndex = keyHead * 2u + lane * 2u;
+        const uint packedKey = packHalf2x16(vec2(normalizedK[lane * 2u], normalizedK[lane * 2u + 1u]));
+        const uint packedValue = packHalf2x16(vec2(v[valueIndex], v[valueIndex + 1u]));
+        currentKey[lane] = packedKey;
+        currentValue[lane] = packedValue;
+        if ((head & 1u) == 0u) {
+            const uint dest = p.start * 512u + keyHead + lane;
+            keys[dest] = packedKey;
+            values[dest] = packedValue;
+        }
+    }
+    barrier();
+
+    // Fast path for pos 0 (visible == 1): softmax([score]) == [1.0] identically!
+    if (p.start == 0u) {
+        const vec2 unpacked = unpackHalf2x16(currentValue[lane >> 1u]);
+        outputValues[qIndex] = (lane & 1u) == 0u ? unpacked.x : unpacked.y;
+        return;
+    }
+
+    // Single-pass exact attention for visible in [2..16]
+    const uint key = lane >> 3u;
+    const uint dotLane = lane & 7u;
+    float contribution = 0.0;
+    if (key < p.start) {
+        const uint address = key * 512u + keyHead;
+        for (uint stripe = 0u; stripe < 8u; ++stripe) {
+            const uint pair = dotLane + 8u * stripe;
+            contribution = accumulateDot(contribution, keys[address + pair], pair);
+        }
+    } else if (key == p.start) {
+        for (uint stripe = 0u; stripe < 8u; ++stripe) {
+            const uint pair = dotLane + 8u * stripe;
+            contribution = accumulateDot(contribution, currentKey[pair], pair);
+        }
+    }
+    contribution += subgroupShuffleDown(contribution, 4u);
+    contribution += subgroupShuffleDown(contribution, 2u);
+    contribution += subgroupShuffleDown(contribution, 1u);
+    if (dotLane == 0u) {
+        probabilities[key] = (key < visible) ? (contribution * 0.0883883476) : -3.402823e38;
+    }
+    barrier();
+
+    // Parallel softmax across warp 0 (zero serial thread-0 exp() loop!)
+    if (lane < 32u) {
+        const float sc = (lane < visible) ? probabilities[lane] : -3.402823e38;
+        const float maxSc = subgroupMax(sc);
+        const float w = (lane < visible) ? exp(sc - maxSc) : 0.0;
+        const float invNorm = 1.0 / subgroupAdd(w);
+        if (lane < visible) {
+            probabilities[lane] = w * invNorm;
+        }
+    }
+    barrier();
+
+    const uint vCol = keyHead + (lane >> 1u);
+    const uint vHalf = lane & 1u;
+    float accumulator = 0.0;
+    for (uint kIdx = 0u; kIdx < p.start; ++kIdx) {
+        const vec2 unpacked = unpackHalf2x16(values[kIdx * 512u + vCol]);
+        accumulator = fma(probabilities[kIdx], vHalf == 0u ? unpacked.x : unpacked.y, accumulator);
+    }
+    {
+        const vec2 unpacked = unpackHalf2x16(currentValue[lane >> 1u]);
+        accumulator = fma(probabilities[p.start], vHalf == 0u ? unpacked.x : unpacked.y, accumulator);
+    }
+    outputValues[qIndex] = accumulator;
+}

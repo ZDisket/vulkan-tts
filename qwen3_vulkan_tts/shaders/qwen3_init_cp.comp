@@ -1,0 +1,40 @@
+#version 450
+
+// Copies talker.codec_embedding[tokens[0]] into cpOut[cpOffset + 0..1023]
+// and initializes talkerAccum[0..1023] = talker.codec_embedding[tokens[0]] + ttsPad[0..1023].
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer Tokens { uint tokens[]; };
+layout(set = 0, binding = 1, std430) readonly buffer EmbedData { uint embedWords[]; };
+layout(set = 0, binding = 2, std430) readonly buffer EmbedScales { float embedScales[]; };
+layout(set = 0, binding = 3, std430) readonly buffer TtsPad { float ttsPad[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer CpOut { float cpOut[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer TalkerAccum { float talkerAccum[]; };
+layout(push_constant) uniform Parameters {
+    uint hidden;
+    uint format;   // 0 = F16, 1 = F32, 2 = I8
+    uint cpOffset; // 0 for standalone cp_c0, hidden for batch-2 cp_x[1]
+} p;
+
+float loadEmbed(uint row, uint col) {
+    if (p.format == 0u) {
+        uint idx = row * p.hidden + col;
+        vec2 pair = unpackHalf2x16(embedWords[idx >> 1u]);
+        return (idx & 1u) == 0u ? pair.x : pair.y;
+    } else if (p.format == 2u) {
+        uint idx = row * p.hidden + col;
+        int q = bitfieldExtract(int(embedWords[idx >> 2u]), int((idx & 3u) * 8u), 8);
+        return float(q) * embedScales[row];
+    } else {
+        return uintBitsToFloat(embedWords[row * p.hidden + col]);
+    }
+}
+
+void main() {
+    const uint c0 = tokens[0];
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint col = tid; col < p.hidden; col += 256u) {
+        float e = loadEmbed(c0, col);
+        cpOut[p.cpOffset + col] = e;
+        talkerAccum[col] = e + ttsPad[col];
+    }
+}

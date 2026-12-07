@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "codec_half.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0, binding=0, std430) readonly buffer Signal {float x[];};
+layout(set=0, binding=1, std430) readonly buffer Update {float update[];};
+layout(set=0, binding=2, std430) readonly buffer Scale {uint scale[];};
+layout(set=0, binding=3, std430) writeonly buffer Output {float y[];};
+layout(push_constant) uniform Shape {uint width;} p;
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= p.width) return;
+    uint offset = gl_WorkGroupID.y * p.width + col;
+    float weight = unpackHalf2x16(scale[col/2u])[col%2u];
+    y[offset] = halfRound(x[offset] + halfRound(halfRound(update[offset]) * weight));
+}

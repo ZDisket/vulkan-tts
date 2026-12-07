@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "audio_gelu.glsl"
+#include "audio_conv_layout.glsl"
+
+// Each workgroup covers 16 sites of one transpose phase and 32 channels.
+// A site reuses its input for four output channels in each invocation.
+layout(local_size_x = 8, local_size_y = 4) in;
+shared int input_offset[16];
+shared float input_tile[16][17];
+shared float weight_tile[16][33];
+
+ivec2 output_position(int site, ivec2 phase, ivec2 step_size) {
+    int width = (p.output_width + step_size.x - 1) / step_size.x;
+    return ivec2(site % width, site / width) * step_size + phase;
+}
+
+void store_row(int site, int channel, ivec2 phase, ivec2 step_size, vec4 sums) {
+    ivec2 pos = output_position(site, phase, step_size);
+    if (pos.y >= p.output_height || pos.x >= p.output_width) return;
+    int offset = (pos.y * p.output_width + pos.x) * p.output_channels;
+    for (int i = 0; i < 4; ++i) {
+        int c = channel + i * 8;
+        float value = sums[i] + bias_data[c];
+        output_data[offset + c] = p.activation != 0 ? gelu(value) : value;
+    }
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationIndex);
+    int column = int(gl_LocalInvocationID.x);
+    int row = int(gl_LocalInvocationID.y);
+    int first_site = int(gl_WorkGroupID.x) * 16;
+    int first_channel = int(gl_WorkGroupID.y) * 32;
+    ivec2 stride = ivec2(p.stride_x, p.stride_y);
+    ivec2 step_size = p.transpose != 0 ? stride : ivec2(1);
+    int phase_id = int(gl_WorkGroupID.z);
+    ivec2 phase = ivec2(phase_id % step_size.x, phase_id / step_size.x);
+    ivec2 pad = ivec2(p.pad_x, p.pad_y);
+    ivec2 first_tap = (phase + pad + ivec2(0, p.output_first_y)) % step_size;
+    vec4 sum0 = vec4(0.0), sum1 = vec4(0.0), sum2 = vec4(0.0), sum3 = vec4(0.0);
+    for (int ky = first_tap.y; ky < p.kernel_y; ky += step_size.y) {
+        for (int kx = first_tap.x; kx < p.kernel_x; kx += step_size.x) {
+            if (lane < 16) {
+                ivec2 pos = output_position(first_site + lane, phase, step_size) + ivec2(0, p.output_first_y);
+                ivec2 tap = ivec2(kx * p.dilation_x, ky * p.dilation_y);
+                ivec2 input_pos = p.transpose != 0 ? (pos + pad - tap) / stride : pos * stride - pad + tap;
+                input_pos.y -= p.input_first_y;
+                bool inside = input_pos.x >= 0 && input_pos.x < p.input_width &&
+                              input_pos.y >= 0 && input_pos.y < p.input_height;
+                input_offset[lane] = inside ? (input_pos.y * p.input_width + input_pos.x) * p.input_channels : -1;
+            }
+            barrier();
+            int tap_offset = (ky * p.kernel_x + kx) * p.input_channels;
+            for (int base = 0; base < p.input_channels; base += 16) {
+                for (int i = lane; i < 32 * 16; i += 32) {
+                    int c = i / 16, k = i % 16;
+                    int weight_row = (first_channel + c) * p.kernel_y * p.kernel_x * p.input_channels;
+                    weight_tile[k][c] = weight_data[weight_row + tap_offset + base + k];
+                }
+                for (int i = lane; i < 16 * 16; i += 32) {
+                    int site = i / 16, k = i % 16;
+                    int offset = input_offset[site];
+                    input_tile[k][site] = offset >= 0 ? input_data[offset + base + k] : 0.0;
+                }
+                barrier();
+                for (int k = 0; k < 16; ++k) {
+                    vec4 w = vec4(weight_tile[k][column], weight_tile[k][column + 8],
+                                  weight_tile[k][column + 16], weight_tile[k][column + 24]);
+                    sum0 = fma(vec4(input_tile[k][row]), w, sum0);
+                    sum1 = fma(vec4(input_tile[k][row + 4]), w, sum1);
+                    sum2 = fma(vec4(input_tile[k][row + 8]), w, sum2);
+                    sum3 = fma(vec4(input_tile[k][row + 12]), w, sum3);
+                }
+                barrier();
+            }
+        }
+    }
+    store_row(first_site + row, first_channel + column, phase, step_size, sum0);
+    store_row(first_site + row + 4, first_channel + column, phase, step_size, sum1);
+    store_row(first_site + row + 8, first_channel + column, phase, step_size, sum2);
+    store_row(first_site + row + 12, first_channel + column, phase, step_size, sum3);
+}

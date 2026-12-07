@@ -1,0 +1,101 @@
+#version 450
+
+// Shared-memory tiled Causal ConvTranspose1d: [Tin, Cin] -> [Tin * stride, Cout]
+// Supports K = stride (taps=1) and K = 2*stride (taps=2), right_pad = K - stride.
+// Weight layout: [Cout, K, Cin].
+// Workgroup (8, 8) computes 32 output channels (x) x 32 input-frame phases (y) for phase = gl_WorkGroupID.z.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer InBuf { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer WBuf { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BBuf { float b[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint Tin;
+    uint cin;
+    uint cout;
+    uint kernel;
+    uint stride;
+    uint qOffset; // optional tile offset for very long Tin
+} p;
+
+shared float sX[32][17];
+shared float sW[32][17];
+
+void main() {
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const uint tid = ly * 8u + lx;
+
+    const uint coBase = gl_WorkGroupID.x * 32u;
+    const uint qBase = p.qOffset + gl_WorkGroupID.y * 32u;
+    const uint phase = gl_WorkGroupID.z; // 0..stride-1
+
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) {
+        uint co = coBase + lx * 4u + i;
+        float bv = (co < p.cout) ? b[co] : 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[j][i] = bv;
+        }
+    }
+
+    const uint taps = p.kernel / p.stride;
+    const uint wStrideCo = p.kernel * p.cin;
+
+    for (uint m = 0u; m < taps; ++m) {
+        const uint ki = phase + m * p.stride;
+        const uint wKiOff = ki * p.cin;
+        for (uint ciBase = 0u; ciBase < p.cin; ciBase += 16u) {
+            for (uint load = 0u; load < 8u; ++load) {
+                uint elem = tid + load * 64u;
+                uint row = elem >> 4u;
+                uint col = elem & 15u;
+                uint ci = ciBase + col;
+
+                int tin = int(qBase + row) - int(m);
+                sX[row][col] = (tin >= 0 && uint(tin) < p.Tin && ci < p.cin)
+                                   ? x[uint(tin) * p.cin + ci]
+                                   : 0.0;
+
+                uint co = coBase + row;
+                sW[row][col] = (co < p.cout && ci < p.cin)
+                                   ? w[co * wStrideCo + wKiOff + ci]
+                                   : 0.0;
+            }
+            barrier();
+
+            for (uint k = 0u; k < 16u; ++k) {
+                float xv0 = sX[ly * 4u + 0u][k];
+                float xv1 = sX[ly * 4u + 1u][k];
+                float xv2 = sX[ly * 4u + 2u][k];
+                float xv3 = sX[ly * 4u + 3u][k];
+                float wv0 = sW[lx * 4u + 0u][k];
+                float wv1 = sW[lx * 4u + 1u][k];
+                float wv2 = sW[lx * 4u + 2u][k];
+                float wv3 = sW[lx * 4u + 3u][k];
+                acc[0][0] = fma(xv0, wv0, acc[0][0]); acc[0][1] = fma(xv0, wv1, acc[0][1]);
+                acc[0][2] = fma(xv0, wv2, acc[0][2]); acc[0][3] = fma(xv0, wv3, acc[0][3]);
+                acc[1][0] = fma(xv1, wv0, acc[1][0]); acc[1][1] = fma(xv1, wv1, acc[1][1]);
+                acc[1][2] = fma(xv1, wv2, acc[1][2]); acc[1][3] = fma(xv1, wv3, acc[1][3]);
+                acc[2][0] = fma(xv2, wv0, acc[2][0]); acc[2][1] = fma(xv2, wv1, acc[2][1]);
+                acc[2][2] = fma(xv2, wv2, acc[2][2]); acc[2][3] = fma(xv2, wv3, acc[2][3]);
+                acc[3][0] = fma(xv3, wv0, acc[3][0]); acc[3][1] = fma(xv3, wv1, acc[3][1]);
+                acc[3][2] = fma(xv3, wv2, acc[3][2]); acc[3][3] = fma(xv3, wv3, acc[3][3]);
+            }
+            barrier();
+        }
+    }
+
+    for (uint j = 0u; j < 4u; ++j) {
+        uint q = qBase + ly * 4u + j;
+        if (q >= p.Tin) continue;
+        uint tout = q * p.stride + phase;
+        uint outRow = tout * p.cout;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint co = coBase + lx * 4u + i;
+            if (co < p.cout) {
+                y[outRow + co] = acc[j][i];
+            }
+        }
+    }
+}

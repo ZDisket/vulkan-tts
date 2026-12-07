@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer PartialData { float partial_data[]; };
+layout(std430, binding = 1) buffer SumData { float sum_data[]; };
+layout(push_constant) uniform Parameters {
+    uint groups;
+    uint width;
+    uint reset;
+} p;
+
+void main() {
+    const uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (c >= p.width) return;
+    float sum = p.reset != 0u ? 0.0 : sum_data[c];
+    for (uint g = 0u; g < p.groups; ++g) {
+        sum += partial_data[g * p.width + c];
+    }
+    sum_data[c] = sum;
+}

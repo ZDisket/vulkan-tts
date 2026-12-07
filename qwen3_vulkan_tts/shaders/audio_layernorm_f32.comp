@@ -1,0 +1,36 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128u) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Weight { float weight[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Parameters { uint width; } p;
+
+shared float warpSums[4];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x * p.width;
+    float sum = 0.0;
+    for (uint i = lane; i < p.width; i += 128u) sum += x[row + i];
+    float ws = subgroupAdd(sum);
+    if (subgroupElect()) warpSums[gl_SubgroupID] = ws;
+    barrier();
+    const float mean = ((warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])) / float(p.width);
+
+    float var = 0.0;
+    for (uint i = lane; i < p.width; i += 128u) {
+        float d = x[row + i] - mean;
+        var = fma(d, d, var);
+    }
+    float wv = subgroupAdd(var);
+    if (subgroupElect()) warpSums[gl_SubgroupID] = wv;
+    barrier();
+    const float inv = inversesqrt(((warpSums[0] + warpSums[1]) + (warpSums[2] + warpSums[3])) / float(p.width) + 1e-5);
+
+    for (uint i = lane; i < p.width; i += 128u) {
+        y[row + i] = (x[row + i] - mean) * inv * weight[i] + bias[i];
+    }
+}

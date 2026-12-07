@@ -1,0 +1,111 @@
+#version 450
+
+// Multi-mode utility ops for Qwen3-TTS 12Hz Speech Tokenizer Decoder:
+// mode 0: RMSNorm (1 WG of 256 threads per row; eps = push.eps)
+// mode 1: LayerNorm (1 WG of 256 threads per row; eps = push.eps; uses aux = bias)
+// mode 2: LayerScale residual add: dst[i] = dst[i] + a[i] * w[i % width]
+// mode 3: Bias add: dst[i] = a[i] + w[i % width]
+// mode 4: SwiGLU: dst[i] = (a[i] / (1 + exp(-a[i]))) * w[i]
+// mode 5: Causal depthwise Conv1d (k=7, stride=1, dilation=1): a = input[T,C], w = weight[C,7], aux = bias[C], dst = out[T,C]
+// mode 6: Clamp [-1, 1]: dst[i] = clamp(a[i], -1.0, 1.0)
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) readonly buffer InA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer InW { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer InAux { float aux[]; };
+layout(set = 0, binding = 3, std430) buffer OutDst { float dst[]; };
+layout(push_constant) uniform Parameters {
+    uint count;   // rows (modes 0,1,5) or total elements (modes 2,3,4,6)
+    uint width;   // channels
+    uint mode;
+    float eps;
+} p;
+
+shared float sRed[256];
+shared float sRed2[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (p.mode == 0u) {
+        // RMSNorm per row
+        const uint row = gl_WorkGroupID.x;
+        if (row >= p.count) return;
+        const uint base = row * p.width;
+        float sumSq = 0.0;
+        for (uint c = tid; c < p.width; c += 256u) {
+            float v = a[base + c];
+            sumSq += v * v;
+        }
+        sRed[tid] = sumSq;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sRed[tid] += sRed[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(sRed[0] / float(p.width) + p.eps);
+        for (uint c = tid; c < p.width; c += 256u) {
+            dst[base + c] = a[base + c] * inv * w[c];
+        }
+    } else if (p.mode == 1u) {
+        // LayerNorm per row
+        const uint row = gl_WorkGroupID.x;
+        if (row >= p.count) return;
+        const uint base = row * p.width;
+        float sum = 0.0;
+        for (uint c = tid; c < p.width; c += 256u) {
+            sum += a[base + c];
+        }
+        sRed[tid] = sum;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sRed[tid] += sRed[tid + s];
+            barrier();
+        }
+        float mean = sRed[0] / float(p.width);
+        float var = 0.0;
+        for (uint c = tid; c < p.width; c += 256u) {
+            float d = a[base + c] - mean;
+            var += d * d;
+        }
+        sRed2[tid] = var;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sRed2[tid] += sRed2[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(sRed2[0] / float(p.width) + p.eps);
+        for (uint c = tid; c < p.width; c += 256u) {
+            dst[base + c] = (a[base + c] - mean) * inv * w[c] + aux[c];
+        }
+    } else if (p.mode == 5u) {
+        // Causal depthwise Conv1d (k=7)
+        const uint idx = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 256u + tid;
+        const uint total = p.count * p.width;
+        if (idx >= total) return;
+        const uint t = idx / p.width;
+        const uint c = idx - t * p.width;
+        float acc = aux[c];
+        const uint wBase = c * 7u;
+        for (uint k = 0u; k < 7u; ++k) {
+            int tin = int(t) - int(6u - k);
+            if (tin >= 0) {
+                acc = fma(a[uint(tin) * p.width + c], w[wBase + k], acc);
+            }
+        }
+        dst[idx] = acc;
+    } else {
+        const uint idx = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 256u + tid;
+        if (idx >= p.count) return;
+        if (p.mode == 2u) {
+            dst[idx] = fma(a[idx], w[idx % p.width], dst[idx]);
+        } else if (p.mode == 3u) {
+            dst[idx] = a[idx] + w[idx % p.width];
+        } else if (p.mode == 4u) {
+            float g = a[idx];
+            dst[idx] = (g / (1.0 + exp(-g))) * w[idx];
+        } else if (p.mode == 6u) {
+            dst[idx] = clamp(a[idx], -1.0, 1.0);
+        } else if (p.mode == 7u) {
+            dst[idx] = a[p.width + idx];
+        }
+    }
+}

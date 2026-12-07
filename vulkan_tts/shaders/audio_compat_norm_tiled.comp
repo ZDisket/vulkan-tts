@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exact_fp32.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint width; uint group_stride; } p;
+
+const uint rows_per_group = 16u;
+shared float values[16][129];
+shared float means[16];
+shared float inverse_stds[16];
+
+void main() {
+    const uint first = (gl_WorkGroupID.y * p.group_stride + gl_WorkGroupID.x) * rows_per_group;
+    const uint lane = gl_LocalInvocationIndex;
+    for (uint item = 0u; item < rows_per_group; ++item) {
+        const uint row = first + item;
+        values[item][lane] = row < p.rows ? input_data[row * 128u + lane] : 0.0;
+    }
+    barrier();
+    // One lane keeps the original ascending reduction order for each row.
+    if (lane < rows_per_group && first + lane < p.rows) {
+        precise float sum = 0.0;
+        for (uint c = 0u; c < 128u; ++c) sum += values[lane][c];
+        precise float mean = sum * 0.0078125;
+        precise float variance = 0.0;
+        for (uint c = 0u; c < 128u; ++c) {
+            precise float delta = values[lane][c] - mean;
+            variance += delta * delta;
+        }
+        precise float average_variance = variance * 0.0078125;
+        means[lane] = mean;
+        inverse_stds[lane] = exactQuotient(1.0, exactSqrt(average_variance + 1e-5));
+    }
+    barrier();
+    for (uint item = 0u; item < rows_per_group; ++item) {
+        const uint row = first + item;
+        if (row < p.rows) {
+            precise float normalized = (values[item][lane] - means[item]) * inverse_stds[item] *
+                                        weight_data[lane] + bias_data[lane];
+            output_data[row * 128u + lane] = normalized;
+        }
+    }
+}

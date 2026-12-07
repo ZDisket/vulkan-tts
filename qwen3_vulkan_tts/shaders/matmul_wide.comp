@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "matmul_core.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const uint tile = 32u;
+const uint inner = 16u;
+shared float matrixTile[16][33];
+shared float inputTile[16][33];
+
+void main() {
+    uint sampleBase = gl_WorkGroupID.y * tile;
+    uint rowBase = gl_WorkGroupID.x * tile;
+    uint rowIndex = gl_LocalInvocationID.x;
+    uint sampleIndex = gl_LocalInvocationID.y;
+    vec4 sum0 = vec4(0.0);
+    vec4 sum1 = vec4(0.0);
+    vec4 sum2 = vec4(0.0);
+    vec4 sum3 = vec4(0.0);
+    for (uint start = 0u; start < p.cols; start += inner) {
+        for (uint offset = gl_LocalInvocationIndex; offset < tile * inner; offset += 64u) {
+            uint tileRow = offset / inner;
+            uint k = offset % inner;
+            uint item = sampleBase + tileRow;
+            uint column = start + k;
+            matrixTile[k][tileRow] = loadWeight(rowBase + tileRow, column);
+            inputTile[k][tileRow] = (item < p.batch && column < p.cols)
+                ? inputValue[item * p.cols + column] : 0.0;
+        }
+        barrier();
+        for (uint k = 0u; k < inner; ++k) {
+            vec4 w = vec4(matrixTile[k][rowIndex], matrixTile[k][rowIndex + 8u],
+                          matrixTile[k][rowIndex + 16u], matrixTile[k][rowIndex + 24u]);
+            sum0 = fma(vec4(inputTile[k][sampleIndex]), w, sum0);
+            sum1 = fma(vec4(inputTile[k][sampleIndex + 8u]), w, sum1);
+            sum2 = fma(vec4(inputTile[k][sampleIndex + 16u]), w, sum2);
+            sum3 = fma(vec4(inputTile[k][sampleIndex + 24u]), w, sum3);
+        }
+        barrier();
+    }
+    for (uint lane = 0u; lane < 4u; ++lane) {
+        uint row = rowBase + rowIndex + lane * 8u;
+        storeOutput(row, sampleBase + sampleIndex, sum0[lane]);
+        storeOutput(row, sampleBase + sampleIndex + 8u, sum1[lane]);
+        storeOutput(row, sampleBase + sampleIndex + 16u, sum2[lane]);
+        storeOutput(row, sampleBase + sampleIndex + 24u, sum3[lane]);
+    }
+}

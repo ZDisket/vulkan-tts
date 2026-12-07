@@ -1,0 +1,88 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "audio_gelu.glsl"
+#include "audio_conv_layout.glsl"
+#include "audio_conv_io.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+shared float inputs[16][17];
+shared float weights[16][17];
+
+ivec2 output_position(int site, ivec2 phase, ivec2 steps, int sites_wide) {
+    return ivec2(site % sites_wide, site / sites_wide) * steps + phase;
+}
+
+bool inside_output(ivec2 pos, int channel) {
+    return pos.y < p.output_height && pos.x < p.output_width && channel < p.output_channels;
+}
+
+void save_output(ivec2 pos, int channel, float sum) {
+    sum += bias_data[channel];
+    if (p.activation != 0) sum = gelu(sum);
+    output_data[(pos.y * p.output_width + pos.x) * p.output_channels + channel] = sum;
+}
+
+void main() {
+    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    int group_site = int(gl_WorkGroupID.x) * 16;
+    int group_channel = int(gl_WorkGroupID.y) * 16;
+    int oc = group_channel + lane.x;
+    ivec2 steps = p.transpose != 0 ? ivec2(p.stride_x, p.stride_y) : ivec2(1);
+    int work_phase = int(gl_WorkGroupID.z);
+    ivec2 phase = ivec2(work_phase % steps.x, work_phase / steps.x);
+    int sites_wide = (p.output_width + steps.x - 1) / steps.x;
+    ivec2 out_pos[2] = ivec2[2](
+        output_position(group_site + lane.y, phase, steps, sites_wide),
+        output_position(group_site + lane.y + 8, phase, steps, sites_wide));
+    ivec2 input_pos[2] = ivec2[2](out_pos[0] + ivec2(0, p.output_first_y),
+                                  out_pos[1] + ivec2(0, p.output_first_y));
+    if (p.depthwise != 0) {
+        for (int site = 0; site < 2; ++site) {
+            if (!inside_output(out_pos[site], oc)) continue;
+            float sum = 0.0;
+            for (int ky = 0; ky < p.kernel_y; ++ky) {
+                for (int kx = 0; kx < p.kernel_x; ++kx) {
+                    float w = weight_data[(oc * p.kernel_y + ky) * p.kernel_x + kx];
+                    sum = fma(load_input(source_position(input_pos[site], ivec2(kx, ky)), oc), w, sum);
+                }
+            }
+            save_output(out_pos[site], oc, sum);
+        }
+        return;
+    }
+
+    int tap_x = p.transpose != 0 ? (phase.x + p.pad_x) % steps.x : 0;
+    int tap_y = p.transpose != 0 ? (phase.y + p.output_first_y + p.pad_y) % steps.y : 0;
+    int taps_x = (p.kernel_x - tap_x + steps.x - 1) / steps.x;
+    int taps_y = (p.kernel_y - tap_y + steps.y - 1) / steps.y;
+    int count = p.input_channels * taps_x * taps_y;
+    float sum[2] = float[2](0.0, 0.0);
+    for (int k = 0; k < count; k += 16) {
+        int i = k + lane.x;
+        for (int site = 0; site < 2; ++site) {
+            int row = lane.y + 8 * site;
+            if (i < count) {
+                int ic = i % p.input_channels;
+                int tap = i / p.input_channels;
+                int kx = tap_x + (tap % taps_x) * steps.x;
+                int ky = tap_y + (tap / taps_x) * steps.y;
+                inputs[row][lane.x] = load_input(source_position(input_pos[site], ivec2(kx, ky)), ic);
+                int wc = group_channel + row;
+                weights[row][lane.x] = wc < p.output_channels ?
+                    weight_data[((wc * p.kernel_y + ky) * p.kernel_x + kx) * p.input_channels + ic] : 0.0;
+            } else {
+                inputs[row][lane.x] = 0.0;
+                weights[row][lane.x] = 0.0;
+            }
+        }
+        barrier();
+        for (int j = 0; j < 16; ++j) {
+            sum[0] = fma(inputs[lane.y][j], weights[lane.x][j], sum[0]);
+            sum[1] = fma(inputs[lane.y + 8][j], weights[lane.x][j], sum[1]);
+        }
+        barrier();
+    }
+    for (int site = 0; site < 2; ++site) {
+        if (inside_output(out_pos[site], oc)) save_output(out_pos[site], oc, sum[site]);
+    }
+}

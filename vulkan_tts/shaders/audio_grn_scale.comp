@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer PartialData { float partial_data[]; };
+layout(std430, binding = 1) readonly buffer GammaData { float gamma_data[]; };
+layout(std430, binding = 2) writeonly buffer ScaleData { float scale_data[]; };
+layout(push_constant) uniform Parameters { uint groups; uint width; } p;
+shared float response[512];
+shared float sums[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    float response_sum = 0.0;
+    for (uint c = lane; c < p.width; c += 64) {
+        float value = 0.0;
+        for (uint i = 0; i < p.groups; ++i) value += partial_data[i * p.width + c];
+        response[c] = sqrt(value);
+        response_sum += response[c];
+    }
+    sums[lane] = response_sum;
+    barrier();
+    for (uint j = 32; j > 0; j >>= 1) {
+        if (lane < j) sums[lane] += sums[lane + j];
+        barrier();
+    }
+    float inv = 1.0 / (sums[0] / float(p.width) + 1e-6);
+    for (uint c = lane; c < p.width; c += 64) scale_data[c] = gamma_data[c] * response[c] * inv;
+}

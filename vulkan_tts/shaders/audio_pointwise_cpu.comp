@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "audio_gelu.glsl"
+
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer InputData { float input_data[]; };
+layout(std430, binding = 1) readonly buffer WeightData { float weight_data[]; };
+layout(std430, binding = 2) readonly buffer BiasData { float bias_data[]; };
+layout(std430, binding = 3) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters { uint rows; uint in_width; uint out_width; uint activation; } p;
+shared float input_tile[16][16 + 1];
+shared float weight_tile[16][33];
+
+void store_row(uint row, uint column, vec4 data) {
+    if (row >= p.rows) return;
+    for (uint i = 0; i < 4; ++i) {
+        uint c = column + i * 8;
+        float value = data[i] + bias_data[c];
+        output_data[row * p.out_width + c] = p.activation != 0 ? gelu(value) : value;
+    }
+}
+
+void main() {
+    uint columns = gl_WorkGroupID.x * 32;
+    uint rows = gl_WorkGroupID.y * 16;
+    uint c = gl_LocalInvocationID.x;
+    uint r = gl_LocalInvocationID.y;
+    uint invocation = gl_LocalInvocationIndex;
+    vec4 sum0 = vec4(0.0);
+    vec4 sum1 = vec4(0.0);
+    vec4 sum2 = vec4(0.0);
+    vec4 sum3 = vec4(0.0);
+    for (uint base = 0; base < p.in_width; base += 16) {
+        for (uint i = invocation; i < 16 * 32; i += 32) {
+            uint co = i / 16;
+            uint k = i % 16;
+            weight_tile[k][co] = weight_data[(columns + co) * p.in_width + base + k];
+        }
+        for (uint i = invocation; i < 16 * 16; i += 32) {
+            uint r_index = i / 16;
+            uint k = i % 16;
+            uint absolute = rows + r_index;
+            input_tile[k][r_index] = absolute < p.rows ? input_data[absolute * p.in_width + base + k] : 0.0;
+        }
+        barrier();
+        for (uint k = 0; k < 16; ++k) {
+            vec4 w = vec4(weight_tile[k][c], weight_tile[k][c + 8], weight_tile[k][c + 16], weight_tile[k][c + 24]);
+            sum0 = fma(vec4(input_tile[k][r]), w, sum0);
+            sum1 = fma(vec4(input_tile[k][r + 4]), w, sum1);
+            sum2 = fma(vec4(input_tile[k][r + 8]), w, sum2);
+            sum3 = fma(vec4(input_tile[k][r + 12]), w, sum3);
+        }
+        barrier();
+    }
+    store_row(rows + r, columns + c, sum0);
+    store_row(rows + r + 4, columns + c, sum1);
+    store_row(rows + r + 8, columns + c, sum2);
+    store_row(rows + r + 12, columns + c, sum3);
+}

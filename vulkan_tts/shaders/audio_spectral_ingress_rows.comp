@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MOSS_AUDIO_SPECTRAL_LAYOUT 1
+#define MOSS_AUDIO_SPECTRAL_SLICE 1
+#include "audio_pointwise_impl.glsl"

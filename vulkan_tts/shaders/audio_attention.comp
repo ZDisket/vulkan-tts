@@ -1,0 +1,117 @@
+#version 450
+
+// A workgroup handles one (query, head) and reduces softmax in 512-key tiles.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer OutputData { float output_data[]; };
+layout(push_constant) uniform Parameters {
+    uint frames;
+    uint width;
+    uint heads;
+    uint context;
+} params;
+shared float scores[512];
+shared float reduction[64];
+
+#ifdef MOSS_AUDIO_ATTENTION_TILED
+shared float cached_query[64];
+shared float keys[64][17];
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint frame = gl_WorkGroupID.y;
+    uint dimension = params.width / params.heads;
+    uint stride = params.width * 3;
+    uint offset = head * dimension;
+    uint begin = 0;
+    uint end = params.frames;
+    if (params.context > 0) {
+        begin = frame + 1 > params.context ? frame + 1 - params.context : 0;
+        end = frame + 1;
+    }
+#ifdef MOSS_AUDIO_ATTENTION_TILED
+    const bool coalesced = dimension == 64u && params.frames >= 128u;
+    if (coalesced) {
+        cached_query[lane] = qkv[frame * stride + offset + lane];
+        barrier();
+    }
+#endif
+    float running_max = -3.402823e38;
+    float denominator = 0.0;
+    float numerator = 0.0;
+    for (uint start = begin; start < end; start += 512) {
+        uint count = min(end - start, 512);
+        float lane_max = -3.402823e38;
+#ifdef MOSS_AUDIO_ATTENTION_TILED
+        if (coalesced) {
+            for (uint block = 0; block < count; block += 64u) {
+                float value = 0.0;
+                for (uint first = 0; first < 64u; first += 16u) {
+                    for (uint pos = lane; pos < 64u * 16u; pos += 64u) {
+                        const uint row = pos / 16u;
+                        const uint column = pos % 16u;
+                        const uint i = block + row;
+                        keys[row][column] = i < count
+                            ? qkv[(start + i) * stride + params.width + offset + first + column] : 0.0;
+                    }
+                    barrier();
+                    for (uint j = 0; j < 16u; ++j) {
+                        value = fma(cached_query[first + j], keys[lane][j], value);
+                    }
+                    barrier();
+                }
+                const uint i = block + lane;
+                if (i < count) {
+                    value *= inversesqrt(float(dimension));
+                    scores[i] = value;
+                    lane_max = max(lane_max, value);
+                }
+            }
+        } else {
+#endif
+        for (uint i = lane; i < count; i += 64) {
+            float s = 0.0;
+            for (uint j = 0; j < dimension; ++j) {
+                s = fma(qkv[frame * stride + offset + j],
+                        qkv[(start + i) * stride + params.width + offset + j], s);
+            }
+            s *= inversesqrt(float(dimension));
+            scores[i] = s;
+            lane_max = max(lane_max, s);
+        }
+#ifdef MOSS_AUDIO_ATTENTION_TILED
+        }
+#endif
+        reduction[lane] = lane_max;
+        barrier();
+        for (uint i = 32; i > 0; i >>= 1) {
+            if (lane < i) reduction[lane] = max(reduction[lane], reduction[lane + i]);
+            barrier();
+        }
+        float maximum = max(running_max, reduction[0]);
+        barrier();
+        float lane_sum = 0.0;
+        for (uint i = lane; i < count; i += 64) {
+            scores[i] = exp(scores[i] - maximum);
+            lane_sum += scores[i];
+        }
+        reduction[lane] = lane_sum;
+        barrier();
+        for (uint i = 32; i > 0; i >>= 1) {
+            if (lane < i) reduction[lane] += reduction[lane + i];
+            barrier();
+        }
+        float scale = exp(running_max - maximum);
+        denominator = fma(denominator, scale, reduction[0]);
+        running_max = maximum;
+        if (lane < dimension) {
+            numerator *= scale;
+            for (uint i = 0; i < count; ++i)
+                numerator = fma(scores[i], qkv[(start + i) * stride + 2 * params.width + offset + lane], numerator);
+        }
+        barrier();
+    }
+    if (lane < dimension) output_data[frame * params.width + offset + lane] = numerator / denominator;
+}

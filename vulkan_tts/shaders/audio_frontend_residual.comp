@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Update { uint update_value[]; };
+layout(std430, binding = 1) readonly buffer Residual { uint residual_value[]; };
+layout(std430, binding = 2) readonly buffer Scale { float scale[]; };
+layout(std430, binding = 3) writeonly buffer Output { float output_value[]; };
+layout(std430, binding = 4) buffer Guard { uint flags; };
+layout(push_constant) uniform Parameters { uint count; } p;
+
+uint outOfRange(uint bits) {
+    uint magnitude = bits & 0x7fffffffu;
+    return uint(magnitude != 0u) & uint(magnitude - 0x27800000u >= 0x58000000u - 0x27800000u);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= p.count) return;
+    uint update = update_value[index];
+    uint residual = residual_value[index];
+    // Update and residual are zero or magnitudes in [2^-48, 2^49).
+    // Host-checked scales [2^-36, 2^37) keep the product normal or zero.
+    // Cancellation with a nonzero residual stays on a normal FP32 grid.
+    if ((outOfRange(update) | outOfRange(residual)) != 0u) atomicOr(flags, 8u);
+    precise float term = uintBitsToFloat(update) * scale[index % 512u];
+    precise float result = uintBitsToFloat(residual) + term;
+    output_value[index] = result;
+}

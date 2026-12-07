@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "exact_fp32.glsl"
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Values { uint values[]; };
+layout(std430, binding = 1) readonly buffer Weight { float weight[]; };
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) buffer Guard { uint flags; };
+layout(push_constant) uniform Parameters {
+    uint rows;
+    uint one_bits;
+    uint next_bits;
+    uint half_ulp_bits;
+    uint one_and_half_bits;
+    uint negative_zero_bits;
+} p;
+
+uint outOfRange(uint bits, uint minBits, uint maxBits) {
+    uint magnitude = bits & 0x7fffffffu;
+    return uint(magnitude != 0u) & uint(magnitude - minBits >= maxBits - minBits);
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    if (row == 0u) {
+        // Check ordinary rounding and the sign of zero in this dispatch.
+        const float one = uintBitsToFloat(p.one_bits);
+        const float next = uintBitsToFloat(p.next_bits);
+        const float half_ulp = uintBitsToFloat(p.half_ulp_bits);
+        const float one_and_half = uintBitsToFloat(p.one_and_half_bits);
+        const float negative_zero = uintBitsToFloat(p.negative_zero_bits);
+        precise float sum_lower_tie = one + half_ulp;
+        precise float sum_upper_tie = next + half_ulp;
+        precise float product_upper_tie = next * one_and_half;
+        precise float zero_sum = negative_zero + negative_zero;
+        precise float zero_product = negative_zero * one;
+        precise float exact_cancellation = one - one;
+        if (floatBitsToUint(sum_lower_tie) != 0x3f800000u || floatBitsToUint(sum_upper_tie) != 0x3f800002u ||
+            floatBitsToUint(product_upper_tie) != 0x3fc00002u || floatBitsToUint(zero_sum) != 0x80000000u ||
+            floatBitsToUint(zero_product) != 0x80000000u || floatBitsToUint(exact_cancellation) != 0u) {
+            atomicOr(flags, 1u);
+        }
+    }
+
+    const uint width = 512u;
+    uint base = row * width;
+    uint invalid = 0u;
+    precise float sum = 0.0;
+    for (uint c = 0u; c < width; ++c) {
+        uint value = values[base + c];
+        // Nonzero inputs in [2^-44, 2^25) have a grid of at least 2^-67.
+        // A sum of 512 such FP32 values divided by 512 stays normal or zero.
+        invalid |= outOfRange(value, 0x29800000u, 0x4c000000u);
+        sum += uintBitsToFloat(value);
+    }
+    if (invalid != 0u) {
+        atomicOr(flags, 2u);
+        return;
+    }
+    precise float mean = sum * 0.001953125;
+    precise float variance = 0.0;
+    for (uint c = 0u; c < width; ++c) {
+        precise float delta = uintBitsToFloat(values[base + c]) - mean;
+        // With |delta| >= 2^-58 or zero, a nonzero square is at least
+        // 2^-116 and its contribution survives division by 512 as normal.
+        invalid |= outOfRange(floatBitsToUint(delta), 0x22800000u, 0x4c800000u);
+        variance += delta * delta;
+    }
+    if (invalid != 0u) {
+        atomicOr(flags, 4u);
+        return;
+    }
+    precise float average_variance = variance * 0.001953125;
+    precise float stabilized_variance = average_variance + 1e-5;
+    precise float inverse = exactQuotient(1.0, exactSqrt(stabilized_variance));
+    for (uint c = 0u; c < width; ++c) {
+        precise float result = (uintBitsToFloat(values[base + c]) - mean) * inverse * weight[c] + bias[c];
+        values[base + c] = floatBitsToUint(result);
+    }
+}
