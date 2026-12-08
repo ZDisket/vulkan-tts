@@ -26,8 +26,6 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-constexpr const char* kHfBaseUrl = "https://huggingface.co/ZDisket/Chollima/resolve/main/";
-
 #ifdef _WIN32
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -48,89 +46,160 @@ std::string wide_to_utf8(const std::wstring& w) {
 
 }  // namespace
 
-const std::vector<ModelFileSpec>& ModelDownloader::manifest() {
-    // Exact Chollima FP16 + iSTFTNet3 48 kHz runtime files on ZDisket/Chollima
-    static const std::vector<ModelFileSpec> kFiles = {
-        {"conditioning_config.json", 1086ull},
-        {"speaker_id_map_44.csv", 2115ull},
-        {"tokenizer.bin", 1874511ull},
-        {"qwen3-f16.tsv", 37630ull},
-        {"decoder.tsv", 17319ull},
-        {"vocoder.tsv", 22708ull},
-        {"vocoder.bin", 126436416ull},
-        {"decoder.bin", 429898500ull},
-        {"qwen3-f16.bin", 1930983936ull},
+const std::vector<ModelProfile>& ModelDownloader::profiles() {
+    // Exact repo benchmarks & Hugging Face manifests (Chollima FP16 only; MOSS-TTS-PNY INT8 or FP16)
+    static const std::vector<ModelProfile> kProfiles = {
+        ModelProfile{
+            "chollima-fp16",
+            "chollima",
+            "Chollima",
+            "fp16",
+            "ZDisket/Chollima",
+            "chollima",
+            11.93, 1.67, 1.52, 0.66, 2.04,
+            {
+                {"conditioning_config.json", 1086ull},
+                {"speaker_id_map_44.csv", 2115ull},
+                {"tokenizer.bin", 1874511ull},
+                {"qwen3-f16.tsv", 37630ull},
+                {"decoder.tsv", 17319ull},
+                {"vocoder.tsv", 22708ull},
+                {"vocoder.bin", 126436416ull},
+                {"decoder.bin", 429898500ull},
+                {"qwen3-f16.bin", 1930983936ull},
+            },
+        },
+        ModelProfile{
+            "moss-int8",
+            "moss",
+            "MOSS-TTS-PNY",
+            "int8",
+            "ZDisket/moss-tts-pny-vulkan",
+            "moss",
+            4.59, 0.56, 4.05, 0.66, 4.70,
+            {
+                {"tokenizer.bin", 1875528ull},
+                {"codec.tsv", 46296ull},
+                {"vocoder.tsv", 22704ull},
+                {"tts-int8.tsv", 55680ull},
+                {"vocoder.bin", 125910080ull},
+                {"codec.bin", 1636623872ull},
+                {"tts-int8.bin", 2983453676ull},
+            },
+        },
+        ModelProfile{
+            "moss-fp16",
+            "moss",
+            "MOSS-TTS-PNY",
+            "fp16",
+            "ZDisket/moss-tts-pny-vulkan",
+            "moss",
+            2.94, 0.36, 6.28, 0.94, 7.32,
+            {
+                {"tokenizer.bin", 1875528ull},
+                {"codec.tsv", 46296ull},
+                {"vocoder.tsv", 22704ull},
+                {"tts-f16.tsv", 52547ull},
+                {"vocoder.bin", 125910080ull},
+                {"codec.bin", 1636623872ull},
+                {"tts-f16.bin", 5955127552ull},
+            },
+        },
     };
-    return kFiles;
+    return kProfiles;
 }
 
-std::uint64_t ModelDownloader::total_manifest_bytes() {
+const ModelProfile* ModelDownloader::find_profile(const std::string& id) {
+    for (const auto& p : profiles()) {
+        if (p.id == id) return &p;
+    }
+    return nullptr;
+}
+
+std::uint64_t ModelDownloader::total_profile_bytes(const ModelProfile& p) {
     std::uint64_t total = 0;
-    for (const auto& f : manifest()) total += f.expected_bytes;
+    for (const auto& f : p.files) total += f.expected_bytes;
     return total;
 }
 
-ModelDownloader::ModelDownloader(fs::path assets_dir) : assets_dir_(std::move(assets_dir)) {
-    prog_.file_count = manifest().size();
-    prog_.total_expected = total_manifest_bytes();
-}
+ModelDownloader::ModelDownloader(fs::path chollima_dir, fs::path moss_dir)
+    : chollima_dir_(std::move(chollima_dir)), moss_dir_(std::move(moss_dir)) {}
 
 ModelDownloader::~ModelDownloader() {
     cancel();
     if (worker_.joinable()) worker_.join();
 }
 
-bool ModelDownloader::assets_ready() const {
+fs::path ModelDownloader::dir_for(const std::string& model_id) const {
+    const auto* p = find_profile(model_id);
+    if (p && p->family == "moss") return moss_dir_;
+    return chollima_dir_;
+}
+
+bool ModelDownloader::is_ready(const std::string& model_id) const {
+    const auto* prof = find_profile(model_id);
+    if (!prof) return false;
+    const fs::path dir = dir_for(model_id);
     std::error_code ec;
-    for (const auto& f : manifest()) {
-        const auto p = assets_dir_ / f.filename;
+    for (const auto& f : prof->files) {
+        const auto p = dir / f.filename;
         if (!fs::exists(p, ec)) return false;
         const auto sz = fs::file_size(p, ec);
         if (ec || sz == 0) return false;
-        // Require at least 95% of expected size on large binary weights to guard against truncated files
         if (f.expected_bytes > 100000 && sz + 4096 < f.expected_bytes) return false;
     }
     return true;
 }
 
-std::size_t ModelDownloader::missing_count() const {
+std::size_t ModelDownloader::missing_count(const std::string& model_id) const {
+    const auto* prof = find_profile(model_id);
+    if (!prof) return 0;
+    const fs::path dir = dir_for(model_id);
     std::size_t n = 0;
     std::error_code ec;
-    for (const auto& f : manifest()) {
-        const auto p = assets_dir_ / f.filename;
-        if (!fs::exists(p, ec) || fs::file_size(p, ec) == 0) ++n;
+    for (const auto& f : prof->files) {
+        const auto p = dir / f.filename;
+        if (!fs::exists(p, ec) || fs::file_size(p, ec) < (f.expected_bytes > 100000 ? f.expected_bytes - 4096 : 1)) {
+            ++n;
+        }
     }
     return n;
 }
 
-std::uint64_t ModelDownloader::missing_bytes() const {
+std::uint64_t ModelDownloader::missing_bytes(const std::string& model_id) const {
+    const auto* prof = find_profile(model_id);
+    if (!prof) return 0;
+    const fs::path dir = dir_for(model_id);
     std::uint64_t rem = 0;
     std::error_code ec;
-    for (const auto& f : manifest()) {
-        const auto p = assets_dir_ / f.filename;
+    for (const auto& f : prof->files) {
+        const auto p = dir / f.filename;
         if (fs::exists(p, ec) && fs::file_size(p, ec) >= (f.expected_bytes > 100000 ? f.expected_bytes - 4096 : 1)) {
             continue;
         }
-        const auto part = assets_dir_ / (f.filename + ".part");
+        const auto part = dir / (f.filename + ".part");
         std::uint64_t have = fs::exists(part, ec) ? fs::file_size(part, ec) : 0;
         rem += (have < f.expected_bytes) ? (f.expected_bytes - have) : 0;
     }
     return rem;
 }
 
-void ModelDownloader::start(std::function<void()> on_complete) {
+void ModelDownloader::start(const std::string& model_id, std::function<void(const std::string&)> on_complete) {
+    const auto* prof = find_profile(model_id);
+    if (!prof) return;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (prog_.active) return;
         prog_ = DownloadProgress{};
         prog_.active = true;
-        prog_.file_count = manifest().size();
-        prog_.total_expected = total_manifest_bytes();
+        prog_.model_id = prof->id;
+        prog_.file_count = prof->files.size();
+        prog_.total_expected = total_profile_bytes(*prof);
     }
     cancel_req_.store(false);
     if (worker_.joinable()) worker_.join();
-    worker_ = std::thread([this, cb = std::move(on_complete)]() mutable {
-        run(std::move(cb));
+    worker_ = std::thread([this, p = *prof, cb = std::move(on_complete)]() mutable {
+        run(std::move(p), std::move(cb));
     });
 }
 
@@ -143,14 +212,15 @@ DownloadProgress ModelDownloader::progress() const {
     return prog_;
 }
 
-void ModelDownloader::run(std::function<void()> on_complete) {
+void ModelDownloader::run(ModelProfile profile, std::function<void(const std::string&)> on_complete) {
+    const fs::path target_dir = dir_for(profile.id);
     std::error_code ec;
-    fs::create_directories(assets_dir_, ec);
+    fs::create_directories(target_dir, ec);
 
-    const auto& files = manifest();
+    const std::string base_url = "https://huggingface.co/" + profile.hf_repo + "/resolve/main/";
     std::uint64_t completed_before = 0;
 
-    for (std::size_t i = 0; i < files.size(); ++i) {
+    for (std::size_t i = 0; i < profile.files.size(); ++i) {
         if (cancel_req_.load()) {
             std::lock_guard<std::mutex> lock(mu_);
             prog_.active = false;
@@ -158,8 +228,8 @@ void ModelDownloader::run(std::function<void()> on_complete) {
             return;
         }
 
-        const auto& spec = files[i];
-        const auto final_path = assets_dir_ / spec.filename;
+        const auto& spec = profile.files[i];
+        const auto final_path = target_dir / spec.filename;
         const bool already_ok = fs::exists(final_path, ec) &&
             fs::file_size(final_path, ec) >= (spec.expected_bytes > 100000 ? spec.expected_bytes - 4096 : 1);
 
@@ -178,7 +248,7 @@ void ModelDownloader::run(std::function<void()> on_complete) {
         }
 
         std::string err;
-        const std::string url = std::string(kHfBaseUrl) + spec.filename;
+        const std::string url = base_url + spec.filename;
         if (!download_one(url, final_path, spec.expected_bytes, completed_before, err)) {
             std::lock_guard<std::mutex> lock(mu_);
             prog_.active = false;
@@ -199,7 +269,7 @@ void ModelDownloader::run(std::function<void()> on_complete) {
         prog_.total_bytes = prog_.total_expected;
         prog_.speed_mbps = 0.0;
     }
-    if (on_complete) on_complete();
+    if (on_complete) on_complete(profile.id);
 }
 
 bool ModelDownloader::download_one(const std::string& initial_url,
@@ -217,7 +287,7 @@ bool ModelDownloader::download_one(const std::string& initial_url,
 
 #ifdef _WIN32
     HINTERNET hSession = WinHttpOpen(
-        L"ChollimaStudio/1.0",
+        L"ChollimaStudio/1.1",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -252,9 +322,7 @@ bool ModelDownloader::download_one(const std::string& initial_url,
         }
 
         std::wstring full_path(uc.lpszUrlPath, uc.dwUrlPathLength);
-        if (uc.dwExtraInfoLength > 0) {
-            full_path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-        }
+        if (uc.dwExtraInfoLength > 0) full_path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
         std::wstring host_str(uc.lpszHostName, uc.dwHostNameLength);
         const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
@@ -274,11 +342,8 @@ bool ModelDownloader::download_one(const std::string& initial_url,
             break;
         }
 
-        // Handle redirects manually so Range headers survive cross-host HF -> Xet/LFS CDN hops
         DWORD redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir_policy, sizeof(redir_policy));
-
-        // Generous timeouts for 2 GiB downloads
         WinHttpSetTimeouts(hReq, 30000, 30000, 60000, 120000);
 
         std::wstring headers;
@@ -415,7 +480,6 @@ bool ModelDownloader::download_one(const std::string& initial_url,
     WinHttpCloseHandle(hSession);
     return ok;
 #else
-    // Linux native async curl with live byte/speed progress & clean SIGTERM cancellation
     pid_t pid = ::fork();
     if (pid < 0) {
         err_out = "fork() failed while starting download";

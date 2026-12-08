@@ -1,20 +1,14 @@
 #pragma once
 
-#include "assets.hpp"
-#include "gpu.hpp"
-#include "qwen3_cpu_decoder.hpp"
-#include "qwen3_cpu_talker.hpp"
-#include "qwen3_decoder.hpp"
-#include "qwen3_talker.hpp"
+#include "tts_plugin_api.h"
 
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace studio {
@@ -22,6 +16,9 @@ namespace studio {
 struct EngineStatus {
     bool ready = false;
     bool starting = false;
+    std::string model_id = "chollima-fp16";
+    std::string model_name = "Chollima";
+    std::string family = "chollima";
     std::string device;
     std::string device_mode = "auto";
     std::string weights = "fp16";
@@ -61,15 +58,19 @@ struct SynthOutput {
     std::string emotion_name;
 };
 
-class ChollimaEngine {
+class StudioEngine {
 public:
-    ChollimaEngine(std::filesystem::path assets_dir, std::filesystem::path shaders_dir);
-    ~ChollimaEngine();
+    StudioEngine(std::filesystem::path exe_dir,
+                 std::filesystem::path chollima_shaders,
+                 std::filesystem::path moss_shaders);
+    ~StudioEngine();
 
-    ChollimaEngine(const ChollimaEngine&) = delete;
-    ChollimaEngine& operator=(const ChollimaEngine&) = delete;
+    StudioEngine(const StudioEngine&) = delete;
+    StudioEngine& operator=(const StudioEngine&) = delete;
 
-    void start_async(const std::string& device_mode = "auto");
+    void load_async(const std::string& model_id,
+                    const std::filesystem::path& assets_dir,
+                    const std::string& device_mode = "auto");
     void shutdown();
 
     EngineStatus status() const;
@@ -83,27 +84,40 @@ public:
                                std::uint32_t sample_rate);
 
 private:
-    void load_internal(std::string device_mode, std::uint64_t gen_id);
+    struct LoadedPlugin {
+        void* lib = nullptr;
+        PfnTtsCreate create = nullptr;
+        PfnTtsDestroy destroy = nullptr;
+        PfnTtsGetInfo get_info = nullptr;
+        PfnTtsGetSpeakers get_speakers = nullptr;
+        PfnTtsGetEmotions get_emotions = nullptr;
+        PfnTtsSynthesize synthesize = nullptr;
+        PfnTtsFreeResult free_result = nullptr;
+        std::string family;
+    };
 
-    std::filesystem::path assets_dir_;
-    std::filesystem::path shaders_dir_;
+    void unload_locked();
+    LoadedPlugin open_plugin(const std::string& family);
+    void load_internal(std::string model_id,
+                       std::filesystem::path assets_dir,
+                       std::string device_mode,
+                       std::uint64_t gen_id);
+
+    std::filesystem::path exe_dir_;
+    std::filesystem::path chollima_shaders_;
+    std::filesystem::path moss_shaders_;
 
     mutable std::mutex status_mu_;
     EngineStatus status_;
+    std::vector<std::pair<std::uint32_t, std::string>> cached_speakers_;
+    std::vector<std::string> cached_emotions_;
 
     std::mutex synth_mu_;
     std::atomic<std::uint64_t> load_gen_{0};
     std::thread loader_thread_;
 
-    // Directly owned in-process Chollima FP16 + iSTFTNet3 model objects (zero subprocesses)
-    std::unique_ptr<moss::Tokenizer> tokenizer_;
-    std::unique_ptr<moss::TensorStore> weights_;
-    bool native_cpu_ = false;
-    std::optional<moss::Gpu> gpu_;
-    std::unique_ptr<moss::Qwen3Talker> gpu_talker_;
-    std::unique_ptr<moss::Qwen3Decoder> gpu_decoder_;
-    std::unique_ptr<moss::CpuQwen3Talker> cpu_talker_;
-    std::unique_ptr<moss::CpuQwen3Decoder> cpu_decoder_;
+    LoadedPlugin plugin_;
+    TtsEngineHandle* handle_ = nullptr;
 };
 
 }  // namespace studio

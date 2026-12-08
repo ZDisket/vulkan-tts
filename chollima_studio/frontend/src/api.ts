@@ -30,9 +30,20 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStatus: () => apiJson<StatusResponse>('/api/status'),
 
-  startDownload: () => apiJson<{ ok: boolean }>('/api/download/start', { method: 'POST', body: '{}' }),
+  selectModel: (model_id: string, device?: 'auto' | 'gpu' | 'cpu') =>
+    apiJson<{ ok: boolean }>('/api/model/select', {
+      method: 'POST',
+      body: JSON.stringify(device ? { model_id, device } : { model_id }),
+    }),
 
-  cancelDownload: () => apiJson<{ ok: boolean }>('/api/download/cancel', { method: 'POST', body: '{}' }),
+  startDownload: (model_id: string) =>
+    apiJson<{ ok: boolean }>('/api/download/start', {
+      method: 'POST',
+      body: JSON.stringify({ model_id }),
+    }),
+
+  cancelDownload: () =>
+    apiJson<{ ok: boolean }>('/api/download/cancel', { method: 'POST', body: '{}' }),
 
   setDevice: (device: 'auto' | 'gpu' | 'cpu') =>
     apiJson<{ ok: boolean }>('/api/worker/config', {

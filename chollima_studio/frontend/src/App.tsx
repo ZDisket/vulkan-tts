@@ -28,8 +28,12 @@ import {
   X,
   Repeat,
   Volume2,
+  Layers,
+  HardDrive,
+  Gauge,
 } from 'lucide-react';
 import { api } from './api';
+import appIconUrl from './app_icon.png';
 import {
   analyzeAudioBuffer,
   drawSpectrogram,
@@ -38,6 +42,7 @@ import {
 } from './audioViz';
 import type {
   StatusResponse,
+  ModelInfo,
   TakeItem,
   ScriptLineInput,
   ScriptResponse,
@@ -51,6 +56,7 @@ const EMOTION_COLORS: Record<string, string> = {
   Annoyed: '#c026d3',
   Fearful: '#7c3aed',
   Surprised: '#2563eb',
+  Calm: '#0284c7',
   Disgusted: '#65a30d',
   Whispering: '#6366f1',
   Nonverbal: '#0891b2',
@@ -74,7 +80,7 @@ function fmtTime(sec: number): string {
 }
 
 // ============================================================================
-// Reusable 48 kHz Waveform + Full-Band Spectrogram Player Component
+// Reusable 48 kHz Waveform + Matplotlib Magma Spectrogram Player
 // ============================================================================
 function AudioPlayerCard({
   audioUrl,
@@ -106,10 +112,8 @@ function AudioPlayerCard({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number>(0);
-
   const pendingAutoPlayRef = useRef(false);
 
-  // Autoplay when audioUrl or playTrigger updates
   useEffect(() => {
     if (!autoPlay) return;
     pendingAutoPlayRef.current = true;
@@ -124,7 +128,6 @@ function AudioPlayerCard({
     }
   }, [audioUrl, playTrigger, autoPlay]);
 
-  // Decode & analyze PCM whenever audioUrl changes
   useEffect(() => {
     let cancelled = false;
     setAnalyzed(null);
@@ -154,7 +157,6 @@ function AudioPlayerCard({
     };
   }, [audioUrl]);
 
-  // Draw canvas
   const redraw = useCallback(
     (cur: number, dur: number) => {
       const c = canvasRef.current;
@@ -193,11 +195,8 @@ function AudioPlayerCard({
   const togglePlay = () => {
     const a = audioRef.current;
     if (!a) return;
-    if (a.paused) {
-      a.play().catch(() => {});
-    } else {
-      a.pause();
-    }
+    if (a.paused) a.play().catch(() => {});
+    else a.pause();
   };
 
   const handleScrub = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -217,9 +216,7 @@ function AudioPlayerCard({
   return (
     <div
       className={`rounded-2xl border p-4 transition-colors ${
-        dark
-          ? 'bg-slate-900/80 border-slate-800'
-          : 'bg-white border-slate-200/90 shadow-sm'
+        dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white border-slate-200/90 shadow-sm'
       }`}
     >
       <audio
@@ -244,7 +241,6 @@ function AudioPlayerCard({
         }}
       />
 
-      {/* Top row */}
       <div className="flex items-center justify-between gap-3 mb-3">
         <div className="flex items-center gap-3 min-w-0">
           <button
@@ -302,7 +298,7 @@ function AudioPlayerCard({
                     ? 'text-slate-400'
                     : 'text-slate-500'
               }`}
-              title="48 kHz Full-Band Spectrogram"
+              title="48 kHz Magma Spectrogram"
             >
               <Activity className="w-3.5 h-3.5" />
               <span>Spec</span>
@@ -340,10 +336,9 @@ function AudioPlayerCard({
         </div>
       </div>
 
-      {/* Canvas visualizer */}
       <div
         className={`rounded-xl overflow-hidden border relative ${
-          dark ? 'border-slate-800 bg-slate-950' : 'border-slate-200 bg-slate-50'
+          dark ? 'border-slate-800 bg-black' : 'border-slate-200 bg-black'
         }`}
       >
         <canvas
@@ -365,21 +360,282 @@ function AudioPlayerCard({
 }
 
 // ============================================================================
+// Model Picker & Downloader Screen (Chollima FP16 vs MOSS-TTS-PNY INT8/FP16)
+// ============================================================================
+function ModelManagerView({
+  status,
+  dark,
+  onSelectModel,
+  onDownloadModel,
+  onCancelDownload,
+}: {
+  status: StatusResponse;
+  dark: boolean;
+  onSelectModel: (id: string) => void;
+  onDownloadModel: (id: string) => void;
+  onCancelDownload: () => void;
+}) {
+  const [mossPrec, setMossPrec] = useState<'int8' | 'fp16'>(
+    status.active_model_id === 'moss-fp16' ? 'fp16' : 'int8',
+  );
+
+  const chollima = status.models.find((m) => m.id === 'chollima-fp16');
+  const mossInt8 = status.models.find((m) => m.id === 'moss-int8');
+  const mossFp16 = status.models.find((m) => m.id === 'moss-fp16');
+  const mossActive = mossPrec === 'fp16' ? mossFp16 : mossInt8;
+
+  const dl = status.download;
+
+  const renderCard = (
+    model: ModelInfo | undefined,
+    tagline: string,
+    badge: string,
+    accentClass: string,
+    precToggle?: React.ReactNode,
+  ) => {
+    if (!model) return null;
+    const isDownloadingThis = dl.active && dl.model_id === model.id;
+    const isLoaded = status.worker.ready && status.worker.model_id === model.id;
+    const isStarting = status.worker.starting && status.worker.model_id === model.id;
+    const pct =
+      isDownloadingThis && dl.total_expected > 0
+        ? Math.min(100, (dl.total_bytes / dl.total_expected) * 100)
+        : 0;
+
+    return (
+      <div
+        className={`rounded-3xl border p-6 flex flex-col justify-between transition-all ${
+          isLoaded
+            ? dark
+              ? 'bg-slate-900 border-teal-500/60 ring-2 ring-teal-500/20'
+              : 'bg-white border-teal-500/60 ring-2 ring-teal-500/20 shadow-md'
+            : dark
+              ? 'bg-slate-900/90 border-slate-800'
+              : 'bg-white border-slate-200 shadow-sm'
+        }`}
+      >
+        <div>
+          {/* Top badge & precision selector */}
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <span
+              className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg ${accentClass}`}
+            >
+              {badge}
+            </span>
+            {precToggle || (
+              <span
+                className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg ${
+                  dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                FP16 ONLY
+              </span>
+            )}
+          </div>
+
+          <h2 className="text-xl font-extrabold tracking-tight mb-1">{model.name}</h2>
+          <p className={`text-xs mb-4 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+            {tagline}
+          </p>
+
+          {/* Exact Repo Performance & Memory Benchmarks (Shown BEFORE Downloading) */}
+          <div className="grid grid-cols-2 gap-2.5 mb-4">
+            <div
+              className={`rounded-2xl border p-3 ${
+                dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mb-1">
+                <Gauge className="w-3.5 h-3.5 text-teal-500" />
+                Speed (NVIDIA GPU)
+              </div>
+              <div className="font-mono text-2xl font-extrabold text-teal-600 dark:text-teal-400">
+                {model.gpu_rtf.toFixed(2)}×{' '}
+                <span className="text-xs font-semibold text-slate-400">RT</span>
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5">
+                Native CPU: {model.cpu_rtf.toFixed(2)}× RT
+              </div>
+            </div>
+
+            <div
+              className={`rounded-2xl border p-3 ${
+                dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500 mb-1">
+                <HardDrive className="w-3.5 h-3.5 text-indigo-500" />
+                Peak VRAM
+              </div>
+              <div className="font-mono text-2xl font-extrabold text-indigo-600 dark:text-indigo-400">
+                {model.vram_gib.toFixed(2)}{' '}
+                <span className="text-xs font-semibold text-slate-400">GiB</span>
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5">
+                RAM: +{model.gpu_ram_gib.toFixed(2)}G GPU · {model.cpu_ram_gib.toFixed(2)}G CPU
+              </div>
+            </div>
+          </div>
+
+          <div
+            className={`flex items-center justify-between text-xs px-3 py-2 rounded-xl mb-4 font-mono ${
+              dark ? 'bg-slate-950/70 text-slate-400' : 'bg-slate-50 text-slate-500'
+            }`}
+          >
+            <span className="truncate">HF: {model.hf_repo}</span>
+            <span className="font-bold shrink-0 ml-2">
+              {model.ready ? 'Downloaded' : fmtBytes(model.missing_bytes || model.total_bytes)}
+            </span>
+          </div>
+        </div>
+
+        {/* Download Progress or Action Button */}
+        <div>
+          {isDownloadingThis ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-[11px] font-mono">
+                <span className="font-semibold truncate">
+                  [{dl.file_index + 1}/{dl.file_count}] {dl.current_file}
+                </span>
+                <span className="text-slate-400 shrink-0 ml-2">
+                  {dl.speed_mbps.toFixed(1)} MB/s
+                </span>
+              </div>
+              <div
+                className={`h-2.5 rounded-full overflow-hidden ${
+                  dark ? 'bg-slate-800' : 'bg-slate-100'
+                }`}
+              >
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-teal-500 transition-all duration-300"
+                  style={{ width: `${pct.toFixed(1)}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-mono text-teal-600 dark:text-teal-400 font-semibold">
+                  {pct.toFixed(1)}% · {fmtBytes(dl.total_bytes)} / {fmtBytes(dl.total_expected)}
+                </span>
+                <button
+                  onClick={onCancelDownload}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${
+                    dark
+                      ? 'border-slate-700 text-slate-300 hover:bg-slate-800'
+                      : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Pause
+                </button>
+              </div>
+            </div>
+          ) : isLoaded ? (
+            <div className="w-full py-3 rounded-2xl bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30 font-bold text-sm flex items-center justify-center gap-2">
+              <CheckCircle2 className="w-4 h-4" />
+              Active & Loaded ({model.precision.toUpperCase()})
+            </div>
+          ) : isStarting ? (
+            <div className="w-full py-3 rounded-2xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-bold text-sm flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Loading into memory…
+            </div>
+          ) : model.ready ? (
+            <button
+              onClick={() => onSelectModel(model.id)}
+              disabled={dl.active}
+              className="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
+            >
+              <Zap className="w-4 h-4" />
+              Switch to {model.name} ({model.precision.toUpperCase()})
+            </button>
+          ) : (
+            <button
+              onClick={() => onDownloadModel(model.id)}
+              disabled={dl.active}
+              className="w-full py-3 rounded-2xl bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 disabled:opacity-45 text-white font-bold text-sm shadow-md shadow-indigo-600/15 flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
+            >
+              <Download className="w-4 h-4" />
+              Download {model.name} {model.precision.toUpperCase()} ({fmtBytes(model.missing_bytes || model.total_bytes)})
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <main className="flex-1 max-w-5xl w-full mx-auto px-5 py-8 space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-extrabold tracking-tight">Choose Your Voice Model</h1>
+          <p className={`text-sm mt-1 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+            Compare speed and VRAM before downloading. Weights stream directly from Hugging Face into local <span className="font-mono">assets/</span> (resumable).
+          </p>
+        </div>
+        <span className="font-mono text-xs text-slate-400">All models decode at 48 kHz (iSTFTNet3)</span>
+      </div>
+
+      {dl.error && !dl.active && (
+        <div className="flex items-center gap-2 text-xs text-rose-600 bg-rose-50 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-3">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{dl.error}</span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {renderCard(
+          chollima,
+          'Qwen3-TTS 0.6B · 44 voices · 11 emotions + continuous energy · ultra-fast & fits on any GPU.',
+          'RECOMMENDED · LEAN',
+          dark ? 'bg-teal-500/15 text-teal-300' : 'bg-teal-50 text-teal-700',
+        )}
+
+        {renderCard(
+          mossActive,
+          'Larger global+local transformer · 44 voices · 12 emotions (incl. Calm) + continuous energy.',
+          'LARGE · HIGH CAPACITY',
+          dark ? 'bg-indigo-500/15 text-indigo-300' : 'bg-indigo-50 text-indigo-700',
+          <div
+            className={`flex rounded-lg border p-0.5 ${
+              dark ? 'border-slate-700 bg-slate-950' : 'border-slate-200 bg-slate-100'
+            }`}
+          >
+            {(['int8', 'fp16'] as const).map((p) => (
+              <button
+                key={p}
+                onClick={() => setMossPrec(p)}
+                className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-colors ${
+                  mossPrec === p
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : dark
+                      ? 'text-slate-400 hover:text-slate-200'
+                      : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                {p.toUpperCase()}
+              </button>
+            ))}
+          </div>,
+        )}
+      </div>
+    </main>
+  );
+}
+
+// ============================================================================
 // Main Studio Application
 // ============================================================================
 export default function App() {
   const [dark, setDark] = useState(false);
-  const [tab, setTab] = useState<'studio' | 'script' | 'history'>('studio');
+  const [tab, setTab] = useState<'studio' | 'script' | 'history' | 'models'>('studio');
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [toast, setToast] = useState<{ kind: 'info' | 'error'; msg: string } | null>(null);
 
   // Studio controls
   const [text, setText] = useState(
-    "Shh... keep your voice down. Nobody else knows about this secret wing of the library.",
+    'Shh... keep your voice down. Nobody else knows about this secret wing of the library.',
   );
   const [speakerId, setSpeakerId] = useState(31);
   const [speakerSearch, setSpeakerSearch] = useState('');
-  const [emotionId, setEmotionId] = useState(8); // Whispering
+  const [emotionId, setEmotionId] = useState(8);
   const [energy, setEnergy] = useState(0.25);
   const [takesCount, setTakesCount] = useState<1 | 3 | 5>(1);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -444,12 +700,23 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur?.msg === msg ? null : cur)), 3800);
   }, []);
 
-  // Theme class
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
 
-  // Poll /api/status (faster while downloading or starting worker)
+  // Set browser/WebView2 favicon to crimmyhorse icon
+  useEffect(() => {
+    let link = document.querySelector<HTMLLinkElement>("link[rel='icon']");
+    if (!link) {
+      link = document.createElement('link');
+      link.rel = 'icon';
+      link.type = 'image/png';
+      document.head.appendChild(link);
+    }
+    link.href = appIconUrl;
+  }, []);
+
+  // Poll /api/status
   useEffect(() => {
     let alive = true;
     let timer: any;
@@ -470,14 +737,11 @@ export default function App() {
     };
   }, []);
 
-  // Load history on start & tab switch
   const refreshHistory = useCallback(async () => {
     try {
       const h = await api.getHistory();
       setHistory(h.items || []);
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -489,6 +753,11 @@ export default function App() {
     'Neutral', 'Happy', 'Sad', 'Angry', 'Annoyed',
     'Fearful', 'Surprised', 'Disgusted', 'Whispering', 'Nonverbal', 'Shouting',
   ];
+
+  // Clamp emotionId cleanly if switching between 11-emotion Chollima & 12-emotion MOSS
+  useEffect(() => {
+    if (emotionId >= emotions.length) setEmotionId(0);
+  }, [emotions.length, emotionId]);
 
   const activeEmotionName = emotions[emotionId] || 'Neutral';
   const activeAccent = EMOTION_COLORS[activeEmotionName] || '#4f46e5';
@@ -504,6 +773,30 @@ export default function App() {
   const activeSpeakerName =
     speakers.find((s) => s.id === speakerId)?.name || `Speaker #${speakerId}`;
 
+  const handleSelectModel = async (modelId: string) => {
+    try {
+      await api.selectModel(modelId);
+      const m = status?.models.find((x) => x.id === modelId);
+      if (m?.ready) {
+        showToast(`Loading ${m.name} (${m.precision.toUpperCase()})…`);
+        setTab('studio');
+      } else {
+        setTab('models');
+      }
+    } catch (e: any) {
+      showToast(e?.message || 'Failed to switch model', 'error');
+    }
+  };
+
+  const handleDownloadModel = async (modelId: string) => {
+    try {
+      await api.startDownload(modelId);
+      showToast('Starting Hugging Face download…');
+    } catch (e: any) {
+      showToast(e?.message || 'Download failed to start', 'error');
+    }
+  };
+
   const handleGenerate = async () => {
     if (generating) return;
     const trimmed = text.trim();
@@ -511,8 +804,9 @@ export default function App() {
       showToast('Enter some text first.', 'error');
       return;
     }
-    if (!status?.assets_ready) {
-      showToast('Please download the Chollima FP16 weights first.', 'error');
+    if (!status?.active_ready) {
+      setTab('models');
+      showToast('Please download a model first.', 'error');
       return;
     }
     setGenerating(true);
@@ -545,6 +839,21 @@ export default function App() {
     }
   };
 
+  const generateRef = useRef<() => void>(() => {});
+  generateRef.current = handleGenerate;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (tab !== 'studio') return;
+      if (e.shiftKey && e.key === 'Enter') {
+        e.preventDefault();
+        generateRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [tab]);
+
   const handleScriptGenerate = async () => {
     const valid = scriptLines.filter((l) => l.text.trim().length > 0);
     if (!valid.length) {
@@ -572,7 +881,6 @@ export default function App() {
       if (res.saved_path) {
         showToast(`Saved to ${res.saved_path}`);
       } else {
-        // Fallback browser download (e.g. Linux preview)
         const a = document.createElement('a');
         a.href = `/api/audio/${encodeURIComponent(filename)}?download=1`;
         a.download = suggested;
@@ -589,7 +897,7 @@ export default function App() {
   const handleDeviceSwitch = async (dev: 'auto' | 'gpu' | 'cpu') => {
     try {
       await api.setDevice(dev);
-      showToast(`Switching FP16 engine to ${dev.toUpperCase()}…`);
+      showToast(`Switching engine to ${dev.toUpperCase()}…`);
     } catch (err: any) {
       showToast(err?.message || 'Failed to switch device', 'error');
     }
@@ -606,22 +914,6 @@ export default function App() {
     showToast(`Loaded settings (seed ${item.seed})`);
   };
 
-  const generateRef = useRef<() => void>(() => {});
-  generateRef.current = handleGenerate;
-
-  // Global Shift+Enter shortcut on the Studio tab
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (tab !== 'studio') return;
-      if (e.shiftKey && e.key === 'Enter') {
-        e.preventDefault();
-        generateRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [tab]);
-
   const currentTake = takes[selectedTakeIdx] || null;
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -630,15 +922,12 @@ export default function App() {
       (h) =>
         h.text.toLowerCase().includes(q) ||
         h.speaker.toLowerCase().includes(q) ||
-        h.emotion.toLowerCase().includes(q),
+        h.emotion.toLowerCase().includes(q) ||
+        (h.model_name || '').toLowerCase().includes(q),
     );
   }, [history, historySearch]);
 
-  const dl = status?.download;
-  const dlPct =
-    dl && dl.total_expected > 0
-      ? Math.min(100, (dl.total_bytes / dl.total_expected) * 100)
-      : 0;
+  const showModelsScreen = status !== null && (!status.active_ready || tab === 'models');
 
   return (
     <div
@@ -650,34 +939,36 @@ export default function App() {
       {/* TOP BAR                                                            */}
       {/* ================================================================== */}
       <header
-        className={`sticky top-0 z-30 border-b backdrop-blur-md px-5 h-14 flex items-center justify-between gap-4 ${
-          dark
-            ? 'bg-slate-900/90 border-slate-800'
-            : 'bg-white/90 border-slate-200/80'
+        className={`sticky top-0 z-30 border-b backdrop-blur-md px-5 h-14 flex items-center justify-between gap-3 ${
+          dark ? 'bg-slate-900/90 border-slate-800' : 'bg-white/90 border-slate-200/80'
         }`}
       >
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-600 to-teal-500 flex items-center justify-center shadow-sm">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M4 14L9 5L14 14L19 7"
-                stroke="white"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <circle cx="19" cy="7" r="2.2" fill="#5EEAD4" />
-            </svg>
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="font-extrabold tracking-tight text-base">Chollima</span>
-            <span
-              className={`font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-md ${
-                dark ? 'bg-slate-800 text-teal-400' : 'bg-teal-50 text-teal-700'
-              }`}
-            >
-              FP16 · 48 kHz
-            </span>
+          <img
+            src={appIconUrl}
+            alt="Chollima Studio"
+            className="w-8 h-8 rounded-lg shadow-sm object-cover shrink-0"
+          />
+          <div className="flex items-center gap-2">
+            <span className="font-extrabold tracking-tight text-base">Chollima Studio</span>
+            {status && (
+              <select
+                value={status.active_model_id}
+                onChange={(e) => handleSelectModel(e.target.value)}
+                className={`font-mono text-[11px] font-bold px-2 py-1 rounded-lg border outline-none cursor-pointer ${
+                  dark
+                    ? 'bg-slate-800 border-slate-700 text-teal-300'
+                    : 'bg-teal-50 border-teal-200 text-teal-800'
+                }`}
+                title="Active model profile"
+              >
+                {status.models.map((m) => (
+                  <option key={m.id} value={m.id} className="text-slate-900">
+                    {m.name} · {m.precision.toUpperCase()} {m.ready ? '✓' : `(${fmtBytes(m.total_bytes)})`}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 
@@ -692,14 +983,15 @@ export default function App() {
               ['studio', 'Studio', Mic2],
               ['script', 'Script', MessageSquareText],
               ['history', `History${history.length ? ` (${history.length})` : ''}`, HistoryIcon],
+              ['models', 'Models', Layers],
             ] as const
           ).map(([id, label, Icon]) => {
-            const active = tab === id;
+            const active = showModelsScreen ? id === 'models' : tab === id;
             return (
               <button
                 key={id}
                 onClick={() => setTab(id)}
-                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all ${
                   active
                     ? dark
                       ? 'bg-slate-800 text-white shadow-xs'
@@ -718,7 +1010,6 @@ export default function App() {
 
         {/* Right Controls */}
         <div className="flex items-center gap-2">
-          {/* Device Switcher */}
           <div
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs ${
               dark ? 'bg-slate-900 border-slate-800' : 'bg-slate-50 border-slate-200'
@@ -736,7 +1027,7 @@ export default function App() {
             <select
               value={status?.worker.device_mode || 'auto'}
               onChange={(e) => handleDeviceSwitch(e.target.value as 'auto' | 'gpu' | 'cpu')}
-              disabled={!status?.assets_ready}
+              disabled={!status?.active_ready}
               className={`bg-transparent font-medium outline-none cursor-pointer ${
                 dark ? 'text-slate-200' : 'text-slate-700'
               }`}
@@ -775,123 +1066,24 @@ export default function App() {
       </header>
 
       {/* ================================================================== */}
-      {/* RUNTIME HUGGING FACE MODEL DOWNLOADER (First-run / Missing weights) */}
+      {/* MODELS & RUNTIME DOWNLOAD VIEW                                     */}
       {/* ================================================================== */}
-      {status && !status.assets_ready && (
-        <div className="max-w-3xl w-full mx-auto px-6 pt-12">
-          <div
-            className={`rounded-3xl border p-8 ${
-              dark
-                ? 'bg-slate-900 border-slate-800'
-                : 'bg-white border-slate-200 shadow-lg shadow-slate-900/5'
-            }`}
-          >
-            <div className="flex items-start justify-between gap-4 mb-6">
-              <div>
-                <div className="inline-flex items-center gap-2 text-xs font-mono font-semibold text-indigo-600 dark:text-indigo-400 mb-2">
-                  <Download className="w-3.5 h-3.5" />
-                  FIRST-RUN WEIGHT SETUP
-                </div>
-                <h1 className="text-2xl font-extrabold tracking-tight mb-1.5">
-                  Download Chollima FP16 + iSTFTNet3
-                </h1>
-                <p className={`text-sm ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
-                  Downloads the official open weights directly from{' '}
-                  <span className="font-mono text-indigo-600 dark:text-indigo-400">
-                    huggingface.co/ZDisket/Chollima
-                  </span>{' '}
-                  into your local <span className="font-mono">assets/</span> folder (resumable).
-                </p>
-              </div>
-              <div
-                className={`font-mono text-xs font-bold px-3 py-1.5 rounded-xl shrink-0 ${
-                  dark ? 'bg-slate-800 text-teal-400' : 'bg-teal-50 text-teal-700'
-                }`}
-              >
-                {fmtBytes(status.missing_bytes || status.total_expected)}
-              </div>
-            </div>
-
-            {dl?.active ? (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between text-xs font-mono">
-                  <span className="font-semibold truncate">
-                    [{dl.file_index + 1}/{dl.file_count}] {dl.current_file}
-                  </span>
-                  <span className={dark ? 'text-slate-400' : 'text-slate-500'}>
-                    {fmtBytes(dl.total_bytes)} / {fmtBytes(dl.total_expected)} ·{' '}
-                    {dl.speed_mbps.toFixed(1)} MB/s
-                  </span>
-                </div>
-                <div
-                  className={`h-3 rounded-full overflow-hidden ${
-                    dark ? 'bg-slate-800' : 'bg-slate-100'
-                  }`}
-                >
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-teal-500 transition-all duration-300"
-                    style={{ width: `${dlPct.toFixed(1)}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-teal-600 dark:text-teal-400">
-                    {dlPct.toFixed(1)}% complete
-                  </span>
-                  <button
-                    onClick={() => api.cancelDownload().catch(() => {})}
-                    className={`px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
-                      dark
-                        ? 'border-slate-700 text-slate-300 hover:bg-slate-800'
-                        : 'border-slate-200 text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    Pause / Cancel
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {dl?.error && (
-                  <div className="flex items-center gap-2 text-xs text-rose-600 bg-rose-50 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-900 rounded-xl px-3.5 py-2.5">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>{dl.error}</span>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-3 gap-3 text-xs">
-                  <div className={`rounded-xl p-3 border ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200/80'}`}>
-                    <div className="font-bold mb-0.5">Chollima 0.6B FP16</div>
-                    <div className={dark ? 'text-slate-400' : 'text-slate-500'}>44 Voices · 11 Emotions</div>
-                  </div>
-                  <div className={`rounded-xl p-3 border ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200/80'}`}>
-                    <div className="font-bold mb-0.5">iSTFTNet3 48 kHz</div>
-                    <div className={dark ? 'text-slate-400' : 'text-slate-500'}>Full 0–24 kHz Vocoder</div>
-                  </div>
-                  <div className={`rounded-xl p-3 border ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200/80'}`}>
-                    <div className="font-bold mb-0.5">1.52 GiB VRAM</div>
-                    <div className={dark ? 'text-slate-400' : 'text-slate-500'}>Vulkan GPU or Native CPU</div>
-                  </div>
-                </div>
-
-                <button
-                  onClick={() => api.startDownload().catch((e) => showToast(e.message, 'error'))}
-                  className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 text-white font-bold text-sm shadow-md shadow-indigo-600/20 flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
-                >
-                  <Download className="w-4 h-4" />
-                  Download Weights from Hugging Face ({fmtBytes(status.missing_bytes || status.total_expected)})
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+      {showModelsScreen && status && (
+        <ModelManagerView
+          status={status}
+          dark={dark}
+          onSelectModel={handleSelectModel}
+          onDownloadModel={handleDownloadModel}
+          onCancelDownload={() => api.cancelDownload().catch(() => {})}
+        />
       )}
 
       {/* ================================================================== */}
       {/* TAB 1: STUDIO WORKSPACE                                            */}
       {/* ================================================================== */}
-      {status?.assets_ready && tab === 'studio' && (
+      {!showModelsScreen && status?.active_ready && tab === 'studio' && (
         <main className="flex-1 max-w-7xl w-full mx-auto px-5 py-5 grid grid-cols-12 gap-5">
-          {/* LEFT PANEL: Voice, Emotion, Energy, Sampling */}
+          {/* LEFT PANEL */}
           <aside className="col-span-12 lg:col-span-4 space-y-4">
             {/* Speaker Card */}
             <div
@@ -908,14 +1100,13 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Search box */}
               <div className="relative mb-2.5">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={speakerSearch}
                   onChange={(e) => setSpeakerSearch(e.target.value)}
-                  placeholder="Filter 44 voices…"
+                  placeholder={`Filter ${speakers.length} voices…`}
                   className={`w-full pl-8 pr-3 py-1.5 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-indigo-500/30 ${
                     dark
                       ? 'bg-slate-950 border-slate-800 text-slate-100 placeholder-slate-500'
@@ -924,7 +1115,6 @@ export default function App() {
                 />
               </div>
 
-              {/* Quick favorites */}
               {!speakerSearch && (
                 <div className="flex flex-wrap gap-1.5 mb-2.5">
                   {QUICK_SPEAKERS.map((sid) => {
@@ -950,7 +1140,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* Full voice select */}
               <select
                 value={speakerId}
                 onChange={(e) => setSpeakerId(Number(e.target.value))}
@@ -969,7 +1158,7 @@ export default function App() {
               </select>
             </div>
 
-            {/* Emotion & Energy Card */}
+            {/* Emotion & Energy */}
             <div
               className={`rounded-2xl border p-4 space-y-4 ${
                 dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white border-slate-200/90 shadow-sm'
@@ -982,10 +1171,7 @@ export default function App() {
                   </span>
                   <span
                     className="text-xs font-bold px-2 py-0.5 rounded-md"
-                    style={{
-                      color: activeAccent,
-                      backgroundColor: `${activeAccent}18`,
-                    }}
+                    style={{ color: activeAccent, backgroundColor: `${activeAccent}18` }}
                   >
                     {activeEmotionName}
                   </span>
@@ -1014,16 +1200,12 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Continuous Energy */}
               <div>
                 <div className="flex items-baseline justify-between mb-1.5">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
                     Energy
                   </span>
-                  <span
-                    className="font-mono text-lg font-extrabold"
-                    style={{ color: activeAccent }}
-                  >
+                  <span className="font-mono text-lg font-extrabold" style={{ color: activeAccent }}>
                     {energy.toFixed(2)}
                   </span>
                 </div>
@@ -1044,7 +1226,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* Advanced Sampling Accordion */}
+            {/* Sampling & Seed */}
             <div
               className={`rounded-2xl border overflow-hidden ${
                 dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white border-slate-200/90 shadow-sm'
@@ -1060,11 +1242,7 @@ export default function App() {
                 </span>
                 <span className="flex items-center gap-2 font-mono font-normal normal-case">
                   T={temperature.toFixed(2)}
-                  {showAdvanced ? (
-                    <ChevronUp className="w-4 h-4" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4" />
-                  )}
+                  {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                 </span>
               </button>
 
@@ -1180,9 +1358,8 @@ export default function App() {
             </div>
           </aside>
 
-          {/* RIGHT PANEL: Prompt, Takes Strip, 48 kHz Player */}
+          {/* RIGHT PANEL */}
           <section className="col-span-12 lg:col-span-8 space-y-4">
-            {/* Prompt Composer Card */}
             <div
               className={`rounded-2xl border p-4 ${
                 dark ? 'bg-slate-900/80 border-slate-800' : 'bg-white border-slate-200/90 shadow-sm'
@@ -1199,7 +1376,7 @@ export default function App() {
                     handleGenerate();
                   }
                 }}
-                placeholder="Type what you want Chollima to say… (Shift+Enter to generate)"
+                placeholder="Type what you want synthesized… (Shift+Enter to generate)"
                 className={`w-full resize-none bg-transparent text-base font-medium leading-relaxed outline-none placeholder-slate-400 ${
                   dark ? 'text-slate-100' : 'text-slate-900'
                 }`}
@@ -1247,7 +1424,7 @@ export default function App() {
 
                   {status?.worker.ready && (
                     <span
-                      className={`hidden sm:inline-flex items-center gap-1 text-[11px] font-mono px-2 py-1 rounded-lg ml-2 ${
+                      className={`hidden xl:inline-flex items-center gap-1 text-[11px] font-mono px-2 py-1 rounded-lg ml-1 ${
                         dark ? 'bg-slate-800 text-slate-400' : 'bg-slate-100 text-slate-500'
                       }`}
                     >
@@ -1274,7 +1451,7 @@ export default function App() {
                   ) : !status?.worker.ready ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      Loading FP16 Engine…
+                      Loading {status.worker.model_name}…
                     </>
                   ) : (
                     <>
@@ -1286,7 +1463,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Worker error banner if any */}
             {status?.worker.error && (
               <div className="flex items-center gap-2 text-xs text-rose-600 bg-rose-50 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-3">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1294,7 +1470,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Multi-Take Audition Strip */}
             {takes.length > 1 && (
               <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                 {takes.map((tk, idx) => {
@@ -1330,13 +1505,12 @@ export default function App() {
               </div>
             )}
 
-            {/* 48 kHz Waveform + Spectrogram Player */}
             {currentTake ? (
               <AudioPlayerCard
                 audioUrl={currentTake.audio_url}
                 filename={currentTake.filename}
                 title={`${currentTake.speaker} · ${currentTake.emotion} (E=${currentTake.energy.toFixed(2)})`}
-                subtitle={`${currentTake.duration.toFixed(2)}s · ${currentTake.rtf.toFixed(1)}× realtime · seed ${currentTake.seed} · 48 kHz`}
+                subtitle={`${currentTake.model_name ? `${currentTake.model_name} · ` : ''}${currentTake.duration.toFixed(2)}s · ${currentTake.rtf.toFixed(1)}× realtime · seed ${currentTake.seed} · 48 kHz`}
                 accent={EMOTION_COLORS[currentTake.emotion] || '#4f46e5'}
                 dark={dark}
                 autoPlay={autoPlay}
@@ -1361,15 +1535,15 @@ export default function App() {
       )}
 
       {/* ================================================================== */}
-      {/* TAB 2: MULTI-SPEAKER DIALOGUE SCRIPT MODE                          */}
+      {/* TAB 2: DIALOGUE SCRIPT MODE                                        */}
       {/* ================================================================== */}
-      {status?.assets_ready && tab === 'script' && (
+      {!showModelsScreen && status?.active_ready && tab === 'script' && (
         <main className="flex-1 max-w-5xl w-full mx-auto px-5 py-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-extrabold tracking-tight">Dialogue Script</h2>
               <p className={`text-xs ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
-                Batch-synthesize multi-speaker lines and export a stitched 48 kHz master WAV.
+                Batch-synthesize multi-speaker lines with {status.worker.model_name} and export a stitched 48 kHz master WAV.
               </p>
             </div>
             <div className="flex items-center gap-2.5">
@@ -1417,11 +1591,7 @@ export default function App() {
                 disabled={scriptBusy || !status?.worker.ready}
                 className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-teal-600 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
               >
-                {scriptBusy ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5" />
-                )}
+                {scriptBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
                 Render Dialogue
               </button>
             </div>
@@ -1440,9 +1610,7 @@ export default function App() {
                   value={line.speaker_id}
                   onChange={(e) =>
                     setScriptLines((ls) =>
-                      ls.map((x) =>
-                        x.id === line.id ? { ...x, speaker_id: Number(e.target.value) } : x,
-                      ),
+                      ls.map((x) => (x.id === line.id ? { ...x, speaker_id: Number(e.target.value) } : x)),
                     )
                   }
                   className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${
@@ -1450,19 +1618,15 @@ export default function App() {
                   }`}
                 >
                   {speakers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
+                    <option key={s.id} value={s.id}>{s.name}</option>
                   ))}
                 </select>
 
                 <select
-                  value={line.emotion_id}
+                  value={Math.min(line.emotion_id, emotions.length - 1)}
                   onChange={(e) =>
                     setScriptLines((ls) =>
-                      ls.map((x) =>
-                        x.id === line.id ? { ...x, emotion_id: Number(e.target.value) } : x,
-                      ),
+                      ls.map((x) => (x.id === line.id ? { ...x, emotion_id: Number(e.target.value) } : x)),
                     )
                   }
                   className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${
@@ -1470,9 +1634,7 @@ export default function App() {
                   }`}
                 >
                   {emotions.map((em, idx) => (
-                    <option key={em} value={idx}>
-                      {em}
-                    </option>
+                    <option key={em} value={idx}>{em}</option>
                   ))}
                 </select>
 
@@ -1484,9 +1646,7 @@ export default function App() {
                   value={line.energy}
                   onChange={(e) =>
                     setScriptLines((ls) =>
-                      ls.map((x) =>
-                        x.id === line.id ? { ...x, energy: parseFloat(e.target.value) || 0 } : x,
-                      ),
+                      ls.map((x) => (x.id === line.id ? { ...x, energy: parseFloat(e.target.value) || 0 } : x)),
                     )
                   }
                   title="Energy (0..1)"
@@ -1539,7 +1699,7 @@ export default function App() {
       {/* ================================================================== */}
       {/* TAB 3: HISTORY LIBRARY                                             */}
       {/* ================================================================== */}
-      {status?.assets_ready && tab === 'history' && (
+      {!showModelsScreen && status?.active_ready && tab === 'history' && (
         <main className="flex-1 max-w-5xl w-full mx-auto px-5 py-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-lg font-extrabold tracking-tight">Generation History</h2>
@@ -1549,7 +1709,7 @@ export default function App() {
                 type="text"
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
-                placeholder="Search text, voice, emotion…"
+                placeholder="Search text, voice, model…"
                 className={`w-full pl-8 pr-3 py-1.5 rounded-xl border text-xs outline-none ${
                   dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
                 }`}
@@ -1562,7 +1722,7 @@ export default function App() {
               audioUrl={historyPlaying.audio_url}
               filename={historyPlaying.filename}
               title={`${historyPlaying.speaker} · ${historyPlaying.emotion} (E=${historyPlaying.energy.toFixed(2)})`}
-              subtitle={`${historyPlaying.duration.toFixed(2)}s · ${historyPlaying.rtf.toFixed(1)}× RT · seed ${historyPlaying.seed}`}
+              subtitle={`${historyPlaying.model_name ? `${historyPlaying.model_name} · ` : ''}${historyPlaying.duration.toFixed(2)}s · ${historyPlaying.rtf.toFixed(1)}× RT · seed ${historyPlaying.seed}`}
               accent={EMOTION_COLORS[historyPlaying.emotion] || '#4f46e5'}
               dark={dark}
               autoPlay={true}
@@ -1573,9 +1733,7 @@ export default function App() {
 
           <div className="space-y-2">
             {filteredHistory.length === 0 ? (
-              <div className="text-center py-12 text-sm text-slate-400">
-                No clips generated yet.
-              </div>
+              <div className="text-center py-12 text-sm text-slate-400">No clips generated yet.</div>
             ) : (
               filteredHistory.map((item) => {
                 const col = EMOTION_COLORS[item.emotion] || '#4f46e5';
@@ -1587,7 +1745,7 @@ export default function App() {
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 mb-1">
+                      <div className="flex flex-wrap items-center gap-2 mb-1">
                         <span className="font-bold text-xs">{item.speaker}</span>
                         <span
                           className="text-[11px] font-bold px-2 py-0.5 rounded-md"
@@ -1595,6 +1753,15 @@ export default function App() {
                         >
                           {item.emotion}
                         </span>
+                        {item.model_name && (
+                          <span
+                            className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                              dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {item.model_name}
+                          </span>
+                        )}
                         <span className="font-mono text-[11px] text-slate-400">
                           E={item.energy.toFixed(2)} · {item.duration.toFixed(2)}s · {item.rtf.toFixed(1)}× RT · seed {item.seed}
                         </span>
@@ -1652,7 +1819,7 @@ export default function App() {
         </main>
       )}
 
-      {/* Toast Notification */}
+      {/* Toast */}
       {toast && (
         <div
           className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl shadow-lg border text-xs font-semibold flex items-center gap-2 ${

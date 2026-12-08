@@ -2,8 +2,10 @@ cmake_minimum_required(VERSION 3.24)
 project(Qwen3TtsVulkan VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
-find_package(Vulkan 1.3 QUIET)
-if(NOT Vulkan_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND CMAKE_CROSSCOMPILING AND MINGW)
+if(NOT TARGET Vulkan::Vulkan)
+    find_package(Vulkan 1.3 QUIET)
+endif()
+if(NOT TARGET Vulkan::Vulkan AND NOT Vulkan_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND CMAKE_CROSSCOMPILING AND MINGW)
     find_path(MOSS_HOST_VULKAN_HEADERS vulkan/vulkan.h NO_CMAKE_FIND_ROOT_PATH REQUIRED)
     set(cross_header_root "${CMAKE_CURRENT_BINARY_DIR}/vulkan-headers")
     file(COPY "${MOSS_HOST_VULKAN_HEADERS}/vulkan" "${MOSS_HOST_VULKAN_HEADERS}/vk_video"
@@ -20,7 +22,7 @@ if(NOT Vulkan_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND CMAKE_CROSSCOMP
     target_link_libraries(qwen3-vulkan-loader INTERFACE "${loader_import}")
     add_dependencies(qwen3-vulkan-loader qwen3-vulkan-import)
     add_library(Vulkan::Vulkan ALIAS qwen3-vulkan-loader)
-elseif(NOT Vulkan_FOUND)
+elseif(NOT TARGET Vulkan::Vulkan AND NOT Vulkan_FOUND)
     message(FATAL_ERROR "Vulkan 1.3 headers and loader are required")
 endif()
 

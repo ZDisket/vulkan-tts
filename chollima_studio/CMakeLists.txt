@@ -1,9 +1,64 @@
 cmake_minimum_required(VERSION 3.24)
-project(ChollimaStudio VERSION 1.0.0 LANGUAGES CXX)
+project(ChollimaStudio VERSION 1.1.0 LANGUAGES CXX)
 
-# Pull in the C++20 Vulkan / Native CPU TTS runtime as a static library (in-process, zero subprocesses)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(BUILD_TESTING OFF CACHE BOOL "Disable unit tests when building Studio" FORCE)
+
+find_package(Threads REQUIRED)
+find_package(Vulkan 1.3 QUIET)
+if(NOT Vulkan_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Windows" AND CMAKE_CROSSCOMPILING AND MINGW)
+    find_path(STUDIO_HOST_VULKAN_HEADERS vulkan/vulkan.h NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+    set(cross_header_root "${CMAKE_CURRENT_BINARY_DIR}/vulkan-headers")
+    file(COPY "${STUDIO_HOST_VULKAN_HEADERS}/vulkan" "${STUDIO_HOST_VULKAN_HEADERS}/vk_video"
+        DESTINATION "${cross_header_root}")
+    set(loader_import "${CMAKE_CURRENT_BINARY_DIR}/libvulkan-1.dll.a")
+    set(loader_exports "${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_vulkan_tts/cmake/vulkan-win64.def")
+    add_custom_command(OUTPUT "${loader_import}"
+        COMMAND "${CMAKE_DLLTOOL}" --input-def "${loader_exports}" --output-lib "${loader_import}"
+        DEPENDS "${loader_exports}"
+        VERBATIM)
+    add_custom_target(studio-vulkan-import DEPENDS "${loader_import}")
+    add_library(studio-vulkan-loader INTERFACE)
+    target_include_directories(studio-vulkan-loader SYSTEM INTERFACE "${cross_header_root}")
+    target_link_libraries(studio-vulkan-loader INTERFACE "${loader_import}")
+    add_dependencies(studio-vulkan-loader studio-vulkan-import)
+    add_library(Vulkan::Vulkan ALIAS studio-vulkan-loader)
+    set(Vulkan_FOUND TRUE)
+elseif(NOT Vulkan_FOUND)
+    message(FATAL_ERROR "Vulkan 1.3 headers and loader are required")
+endif()
+
+# Add both TTS cores as static libraries (compiled with PIC, isolated inside separate shared engine plugins)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../qwen3_vulkan_tts" "${CMAKE_CURRENT_BINARY_DIR}/qwen3_tts")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../vulkan_tts" "${CMAKE_CURRENT_BINARY_DIR}/moss_tts")
 
+# 1. Chollima in-process engine library (chollima_engine.dll / libchollima_engine.so)
+add_library(chollima_engine SHARED src/chollima_plugin.cpp)
+target_compile_features(chollima_engine PRIVATE cxx_std_20)
+set_target_properties(chollima_engine PROPERTIES
+    CXX_EXTENSIONS OFF
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(chollima_engine PRIVATE qwen3-core)
+if(MINGW)
+    set_target_properties(chollima_engine PROPERTIES PREFIX "")
+    target_link_options(chollima_engine PRIVATE -static)
+endif()
+
+# 2. MOSS-TTS-PNY in-process engine library (moss_engine.dll / libmoss_engine.so)
+add_library(moss_engine SHARED src/moss_plugin.cpp)
+target_compile_features(moss_engine PRIVATE cxx_std_20)
+set_target_properties(moss_engine PROPERTIES
+    CXX_EXTENSIONS OFF
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_link_libraries(moss_engine PRIVATE moss-core)
+if(MINGW)
+    set_target_properties(moss_engine PROPERTIES PREFIX "")
+    target_link_options(moss_engine PRIVATE -static)
+endif()
+
+# 3. Chollima Studio Desktop App (dynamically loads chollima_engine or moss_engine in-process)
 add_executable(ChollimaStudio
     src/main.cpp
     src/engine.cpp
@@ -13,18 +68,23 @@ add_executable(ChollimaStudio
 
 target_compile_features(ChollimaStudio PRIVATE cxx_std_20)
 set_target_properties(ChollimaStudio PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(ChollimaStudio PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+add_dependencies(ChollimaStudio chollima_engine moss_engine)
 
-# Directly link qwen3-core static library (ChollimaEngine owns model objects in-process)
-target_link_libraries(ChollimaStudio PRIVATE qwen3-core)
-
-# Copy compiled SPIR-V shaders alongside the ChollimaStudio executable so it runs directly from build dir
+# Copy both shader sets next to ChollimaStudio
 add_custom_command(TARGET ChollimaStudio POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ChollimaStudio>/shaders/chollima"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:ChollimaStudio>/shaders/moss"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_BINARY_DIR}/qwen3_tts/shaders"
-        "$<TARGET_FILE_DIR:ChollimaStudio>/shaders"
-    COMMENT "Copying compiled SPIR-V shaders next to ChollimaStudio")
+        "$<TARGET_FILE_DIR:ChollimaStudio>/shaders/chollima"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_BINARY_DIR}/moss_tts/shaders"
+        "$<TARGET_FILE_DIR:ChollimaStudio>/shaders/moss"
+    COMMENT "Copying Chollima and MOSS-TTS SPIR-V shaders next to ChollimaStudio")
 
 if(WIN32)
+    target_sources(ChollimaStudio PRIVATE src/app.rc)
     set(WV2_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2")
     if(NOT EXISTS "${WV2_ROOT}/build/native/include/WebView2.h")
         set(WV2_ROOT "${CMAKE_CURRENT_BINARY_DIR}/webview2")

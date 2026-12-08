@@ -3,10 +3,28 @@ export interface Speaker {
   name: string;
 }
 
+export interface ModelInfo {
+  id: 'chollima-fp16' | 'moss-int8' | 'moss-fp16';
+  family: 'chollima' | 'moss';
+  name: string;
+  precision: 'fp16' | 'int8';
+  hf_repo: string;
+  ready: boolean;
+  missing_bytes: number;
+  total_bytes: number;
+  gpu_rtf: number;
+  cpu_rtf: number;
+  vram_gib: number;
+  gpu_ram_gib: number;
+  cpu_ram_gib: number;
+  vocoder: string;
+}
+
 export interface DownloadState {
   active: boolean;
   done: boolean;
   cancelled: boolean;
+  model_id: string;
   error: string;
   current_file: string;
   file_index: number;
@@ -21,6 +39,9 @@ export interface DownloadState {
 export interface WorkerState {
   ready: boolean;
   starting: boolean;
+  model_id: string;
+  model_name: string;
+  family: string;
   device: string;
   device_mode: 'auto' | 'gpu' | 'cpu';
   weights: string;
@@ -31,12 +52,11 @@ export interface WorkerState {
 }
 
 export interface StatusResponse {
-  assets_ready: boolean;
-  assets_dir: string;
+  active_model_id: string;
+  active_ready: boolean;
+  any_ready: boolean;
   outputs_dir: string;
-  missing_count: number;
-  missing_bytes: number;
-  total_expected: number;
+  models: ModelInfo[];
   download: DownloadState;
   worker: WorkerState;
   speakers: Speaker[];
@@ -48,6 +68,8 @@ export interface TakeItem {
   id: string;
   filename: string;
   audio_url: string;
+  model_id?: string;
+  model_name?: string;
   text: string;
   speaker_id: number;
   speaker: string;
@@ -64,7 +86,6 @@ export interface TakeItem {
   rtf: number;
   sample_rate: number;
   created_at: number;
-  starred?: boolean;
 }
 
 export interface SynthesizeRequest {

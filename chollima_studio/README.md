@@ -1,17 +1,22 @@
 # Chollima Studio (Windows & Linux Desktop GUI)
 
-Standalone C++20 desktop studio for **Chollima FP16 + iSTFTNet3 48 kHz** inference. Links `qwen3-core` statically in-process (zero subprocesses, zero Python, zero Rust) and downloads the open weights directly from [`ZDisket/Chollima`](https://huggingface.co/ZDisket/Chollima) on first run.
+Standalone C++20 desktop studio for **Chollima (FP16)** and **MOSS-TTS-PNY (INT8 / FP16)** with **48 kHz iSTFTNet3** vocoding. Loads isolated in-process engine libraries (`chollima_engine` and `moss_engine`, statically linking `qwen3-core` and `moss-core` with zero subprocesses, zero Python, and zero Rust) and downloads weights directly from Hugging Face on first run.
+
+## Supported Models
+
+| Model | Precision | NVIDIA GPU (`× RT`) | Native CPU (`× RT`) | Peak VRAM | Peak RAM (GPU / CPU) | Download Size |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Chollima** *(Qwen3-TTS 0.6B)* | FP16 | `11.93×` | `1.67×` | `1.52 GiB` | `0.66 GiB` / `2.04 GiB` | `2.32 GiB` (`ZDisket/Chollima`) |
+| **MOSS-TTS-PNY** | INT8 | `4.59×` | `0.56×` | `4.05 GiB` | `0.66 GiB` / `4.70 GiB` | `4.42 GiB` (`ZDisket/moss-tts-pny-vulkan`) |
+| **MOSS-TTS-PNY** | FP16 | `2.94×` | `0.36×` | `6.28 GiB` | `0.94 GiB` / `7.32 GiB` | `7.19 GiB` (`ZDisket/moss-tts-pny-vulkan`) |
 
 ## Features
 
-- **In-process FP16 + 48 kHz iSTFTNet3 engine** — directly owns `moss::Tokenizer`, `moss::TensorStore`, `moss::Gpu`, `moss::Qwen3Talker`/`CpuQwen3Talker`, and `moss::Qwen3Decoder`/`CpuQwen3Decoder`.
-- **Runtime Hugging Face weight downloader** — resumable downloads with live progress and MB/s speed (native WinHTTP on Windows, async `curl` on Linux).
-- **44 voices, 11 emotions, continuous energy (`0.00–1.00`)** + collapsible sampling & seed controls.
-- **`1× / 3× / 5×` Multi-Take auditioning** with `Shift+Enter` quick generate and **Autoplay**.
-- **Interactive 48 kHz player** with matplotlib `magma` `0–24 kHz` mel spectrogram, waveform view, scrubbing, loop, and WAV export.
-- **Dialogue Script mode** — batch multi-speaker synthesis stitched in-RAM to a single 48 kHz master WAV.
-- **Searchable History** — reload exact settings & seed into Studio, replay, or save WAV.
-- **Cross-platform UI** — native Win32 + Microsoft Edge WebView2 window on Windows; automatic browser launch (`xdg-open`) or `--headless` loopback server on Linux.
+- **Model Comparison & Runtime Hugging Face Downloader** — compare speed (`× RT`) and VRAM before downloading; resumable downloads with live MB/s progress (native WinHTTP on Windows, async `curl` on Linux).
+- **Live In-Process Model Switching** — cleanly releases VRAM when switching between Chollima FP16 and MOSS-TTS-PNY (INT8 / FP16), or between Vulkan GPU and Native SIMD CPU.
+- **Expressive Studio** — 43–44 searchable voices, 11–12 emotions + continuous energy (`0.00–1.00`), collapsible sampling & seed controls, `1× / 3× / 5×` Multi-Take Strip, `Shift+Enter` quick generate, and **Autoplay**.
+- **Interactive 48 kHz Player** — matplotlib `magma` `0–24 kHz` mel spectrogram, waveform toggle, scrubbing, loop, and native WAV export.
+- **Dialogue Script & History** — multi-speaker stitched 48 kHz master WAVs and searchable clip archive with one-click settings reload.
 
 ## Build (Linux)
 
@@ -30,17 +35,4 @@ cmake -B build/windows-x64 -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE=../qwen3_vulkan_tts/cmake/mingw-x64.cmake \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build/windows-x64 --target ChollimaStudio -j
-```
-
-*(CMake automatically downloads the official Microsoft WebView2 SDK header + `WebView2Loader.dll` when cross-compiling for Windows.)*
-
-## Editing the Frontend UI (Optional)
-
-Pre-built UI assets are already embedded in `src/embedded_ui.hpp`, so Node.js is only required if you modify `frontend/`:
-
-```sh
-cd chollima_studio/frontend
-npm install
-npm run build
-python3 ../scripts/embed_ui.py
 ```

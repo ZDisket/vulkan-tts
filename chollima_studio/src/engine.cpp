@@ -1,22 +1,27 @@
 #include "engine.hpp"
-
-#include "cpu_ops.hpp"
-#include "pcm16.hpp"
+#include "downloader.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cfenv>
-#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
-#include <sstream>
 #include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace studio {
 namespace {
 
 namespace fs = std::filesystem;
-using Clock = std::chrono::steady_clock;
 
 const std::vector<std::pair<std::uint32_t, std::string>>& default_speakers_list() {
     static const std::vector<std::pair<std::uint32_t, std::string>> kSpeakers = {
@@ -35,22 +40,16 @@ const std::vector<std::pair<std::uint32_t, std::string>>& default_speakers_list(
     return kSpeakers;
 }
 
-std::string native_cpu_label() {
-    std::ostringstream oss;
-    oss << "Native CPU (" << moss::cpu::isa_name(moss::cpu::detected_isa()) << ", "
-        << moss::cpu::shared_pool().size() << " threads)";
-    return oss.str();
-}
-
-bool has_hardware_gpu() {
-    try {
-        for (const auto& d : moss::Gpu::devices()) {
-            if (d.hardware_gpu) return true;
-        }
-    } catch (...) {
-        return false;
-    }
-    return false;
+const std::vector<std::string>& default_emotions_list(const std::string& family) {
+    static const std::vector<std::string> kChollima = {
+        "Neutral", "Happy", "Sad", "Angry", "Annoyed",
+        "Fearful", "Surprised", "Disgusted", "Whispering", "Nonverbal", "Shouting",
+    };
+    static const std::vector<std::string> kMoss = {
+        "Neutral", "Happy", "Sad", "Angry", "Annoyed", "Fearful",
+        "Surprised", "Calm", "Disgusted", "Whispering", "Nonverbal", "Shouting",
+    };
+    return (family == "moss") ? kMoss : kChollima;
 }
 
 void put_le(std::ostream& out, std::uint32_t number, unsigned bytes) {
@@ -61,123 +60,170 @@ void put_le(std::ostream& out, std::uint32_t number, unsigned bytes) {
 
 }  // namespace
 
-ChollimaEngine::ChollimaEngine(fs::path assets_dir, fs::path shaders_dir)
-    : assets_dir_(std::move(assets_dir)), shaders_dir_(std::move(shaders_dir)) {}
+StudioEngine::StudioEngine(fs::path exe_dir, fs::path chollima_shaders, fs::path moss_shaders)
+    : exe_dir_(std::move(exe_dir)),
+      chollima_shaders_(std::move(chollima_shaders)),
+      moss_shaders_(std::move(moss_shaders)),
+      cached_speakers_(default_speakers_list()),
+      cached_emotions_(default_emotions_list("chollima")) {}
 
-ChollimaEngine::~ChollimaEngine() {
+StudioEngine::~StudioEngine() {
     shutdown();
 }
 
-void ChollimaEngine::shutdown() {
-    load_gen_.fetch_add(1);
-    if (loader_thread_.joinable()) {
-        loader_thread_.join();
+void StudioEngine::unload_locked() {
+    if (handle_ && plugin_.destroy) {
+        plugin_.destroy(handle_);
+        handle_ = nullptr;
     }
-    std::lock_guard<std::mutex> lock(synth_mu_);
-    gpu_decoder_.reset();
-    gpu_talker_.reset();
-    gpu_.reset();
-    cpu_decoder_.reset();
-    cpu_talker_.reset();
-    weights_.reset();
-    tokenizer_.reset();
-    {
-        std::lock_guard<std::mutex> sl(status_mu_);
-        status_.ready = false;
-        status_.starting = false;
+    if (plugin_.lib) {
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(plugin_.lib));
+#else
+        dlclose(plugin_.lib);
+#endif
+        plugin_ = LoadedPlugin{};
     }
 }
 
-void ChollimaEngine::start_async(const std::string& device_mode) {
-    const auto gen = load_gen_.fetch_add(1) + 1;
-    if (loader_thread_.joinable()) {
-        loader_thread_.join();
+void StudioEngine::shutdown() {
+    load_gen_.fetch_add(1);
+    if (loader_thread_.joinable()) loader_thread_.join();
+    std::lock_guard<std::mutex> lock(synth_mu_);
+    unload_locked();
+    std::lock_guard<std::mutex> sl(status_mu_);
+    status_.ready = false;
+    status_.starting = false;
+}
+
+StudioEngine::LoadedPlugin StudioEngine::open_plugin(const std::string& family) {
+    const std::string base = (family == "moss") ? "moss_engine" : "chollima_engine";
+#ifdef _WIN32
+    const fs::path lib_path = exe_dir_ / (base + ".dll");
+    HMODULE mod = LoadLibraryW(lib_path.c_str());
+    if (!mod) {
+        throw std::runtime_error("Failed to load " + lib_path.filename().string() +
+                                 " (Win32 err " + std::to_string(GetLastError()) + ")");
     }
+    auto sym = [&](const char* name) -> void* {
+        void* p = reinterpret_cast<void*>(GetProcAddress(mod, name));
+        if (!p) throw std::runtime_error(std::string("Missing symbol ") + name + " in " + base);
+        return p;
+    };
+#else
+    const fs::path lib_path = exe_dir_ / ("lib" + base + ".so");
+    void* mod = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!mod) {
+        const char* e = dlerror();
+        throw std::runtime_error("Failed to load " + lib_path.string() + ": " + (e ? e : "unknown"));
+    }
+    auto sym = [&](const char* name) -> void* {
+        void* p = dlsym(mod, name);
+        if (!p) throw std::runtime_error(std::string("Missing symbol ") + name + " in " + base);
+        return p;
+    };
+#endif
+
+    LoadedPlugin pl;
+    pl.lib = mod;
+    pl.family = family;
+    pl.create = reinterpret_cast<PfnTtsCreate>(sym("tts_create"));
+    pl.destroy = reinterpret_cast<PfnTtsDestroy>(sym("tts_destroy"));
+    pl.get_info = reinterpret_cast<PfnTtsGetInfo>(sym("tts_get_info"));
+    pl.get_speakers = reinterpret_cast<PfnTtsGetSpeakers>(sym("tts_get_speakers"));
+    pl.get_emotions = reinterpret_cast<PfnTtsGetEmotions>(sym("tts_get_emotions"));
+    pl.synthesize = reinterpret_cast<PfnTtsSynthesize>(sym("tts_synthesize"));
+    pl.free_result = reinterpret_cast<PfnTtsFreeResult>(sym("tts_free_result"));
+    return pl;
+}
+
+void StudioEngine::load_async(const std::string& model_id,
+                              const fs::path& assets_dir,
+                              const std::string& device_mode) {
+    const auto* prof = ModelDownloader::find_profile(model_id);
+    if (!prof) return;
+    const auto gen = load_gen_.fetch_add(1) + 1;
+    if (loader_thread_.joinable()) loader_thread_.join();
     {
         std::lock_guard<std::mutex> sl(status_mu_);
         status_.ready = false;
         status_.starting = true;
+        status_.model_id = prof->id;
+        status_.model_name = prof->name;
+        status_.family = prof->family;
+        status_.weights = prof->precision;
         status_.device_mode = device_mode;
         status_.error.clear();
+        cached_emotions_ = default_emotions_list(prof->family);
     }
-    loader_thread_ = std::thread([this, device_mode, gen]() {
-        load_internal(device_mode, gen);
+    loader_thread_ = std::thread([this, id = prof->id, assets_dir, device_mode, gen]() {
+        load_internal(id, assets_dir, device_mode, gen);
     });
 }
 
-void ChollimaEngine::load_internal(std::string device_mode, std::uint64_t gen_id) {
+void StudioEngine::load_internal(std::string model_id,
+                                 fs::path assets_dir,
+                                 std::string device_mode,
+                                 std::uint64_t gen_id) {
     std::lock_guard<std::mutex> lock(synth_mu_);
     if (load_gen_.load() != gen_id) return;
 
-    // Release previous in-process models cleanly before loading new device backend
-    gpu_decoder_.reset();
-    gpu_talker_.reset();
-    gpu_.reset();
-    cpu_decoder_.reset();
-    cpu_talker_.reset();
-    weights_.reset();
-    tokenizer_.reset();
+    const auto* prof = ModelDownloader::find_profile(model_id);
+    if (!prof) return;
+
+    // Release previous in-process model & VRAM cleanly before loading the new model
+    unload_locked();
 
     try {
-        auto tok = std::make_unique<moss::Tokenizer>(assets_dir_);
-        auto store = std::make_unique<moss::TensorStore>(assets_dir_ / "qwen3-f16");
-
-        bool use_cpu = (device_mode == "cpu");
-        if (device_mode == "auto") {
-            use_cpu = !has_hardware_gpu();
+        plugin_ = open_plugin(prof->family);
+        const fs::path shaders = (prof->family == "moss") ? moss_shaders_ : chollima_shaders_;
+        char err[512]{};
+        handle_ = plugin_.create(
+            assets_dir.string().c_str(),
+            shaders.string().c_str(),
+            device_mode.c_str(),
+            prof->precision.c_str(),
+            err,
+            sizeof(err));
+        if (!handle_) {
+            throw std::runtime_error(err[0] ? err : "Failed to initialize TTS engine");
         }
 
-        auto load_cpu = [&]() {
-            native_cpu_ = true;
-            cpu_talker_ = std::make_unique<moss::CpuQwen3Talker>(*store, tok->speakers());
-            cpu_decoder_ = std::make_unique<moss::CpuQwen3Decoder>(assets_dir_, moss::Qwen3VocoderMode::IstftNet3);
-        };
+        TtsEngineInfo info{};
+        plugin_.get_info(handle_, &info);
 
-        if (use_cpu) {
-            load_cpu();
-        } else {
-            try {
-                native_cpu_ = false;
-                gpu_.emplace(shaders_dir_, moss::DevicePreference::Gpu);
-                gpu_talker_ = std::make_unique<moss::Qwen3Talker>(*store, *gpu_, tok->speakers());
-                gpu_decoder_ = std::make_unique<moss::Qwen3Decoder>(assets_dir_, *gpu_, moss::Qwen3VocoderMode::IstftNet3);
-            } catch (const std::exception& gpu_err) {
-                if (device_mode == "gpu") {
-                    throw;
-                }
-                // Automatic graceful fallback to Native SIMD CPU when Vulkan GPU is unavailable
-                gpu_decoder_.reset();
-                gpu_talker_.reset();
-                gpu_.reset();
-                load_cpu();
-                (void)gpu_err;
-            }
+        std::vector<TtsSpeakerEntry> raw_spks(256);
+        const size_t nspk = plugin_.get_speakers(handle_, raw_spks.data(), raw_spks.size());
+        std::vector<std::pair<std::uint32_t, std::string>> spks;
+        for (size_t i = 0; i < nspk; ++i) {
+            spks.emplace_back(raw_spks[i].id, std::string(raw_spks[i].name));
         }
+        std::sort(spks.begin(), spks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-        tokenizer_ = std::move(tok);
-        weights_ = std::move(store);
+        std::vector<const char*> raw_emos(32);
+        const size_t nemo = plugin_.get_emotions(handle_, raw_emos.data(), raw_emos.size());
+        std::vector<std::string> emos;
+        for (size_t i = 0; i < nemo; ++i) emos.emplace_back(raw_emos[i]);
 
         EngineStatus st;
         st.ready = true;
         st.starting = false;
+        st.model_id = prof->id;
+        st.model_name = prof->name;
+        st.family = prof->family;
+        st.device = info.device;
         st.device_mode = device_mode;
-        st.weights = "fp16";
-        st.device = native_cpu_ ? native_cpu_label() : gpu_->device_name();
-        st.tensor_cores = !native_cpu_ && gpu_->supports_coop_mat_f16();
-        st.vocoder = std::string(native_cpu_ ? cpu_decoder_->vocoder_name() : gpu_decoder_->vocoder_name());
-        st.sample_rate = native_cpu_ ? cpu_decoder_->sample_rate() : gpu_decoder_->sample_rate();
+        st.weights = info.weights;
+        st.vocoder = info.vocoder;
+        st.sample_rate = info.sample_rate;
+        st.tensor_cores = info.tensor_cores != 0;
 
         std::lock_guard<std::mutex> sl(status_mu_);
         status_ = std::move(st);
+        if (!spks.empty()) cached_speakers_ = std::move(spks);
+        if (!emos.empty()) cached_emotions_ = std::move(emos);
     } catch (const std::exception& e) {
-        gpu_decoder_.reset();
-        gpu_talker_.reset();
-        gpu_.reset();
-        cpu_decoder_.reset();
-        cpu_talker_.reset();
-        weights_.reset();
-        tokenizer_.reset();
-
+        unload_locked();
         std::lock_guard<std::mutex> sl(status_mu_);
         status_.ready = false;
         status_.starting = false;
@@ -185,106 +231,67 @@ void ChollimaEngine::load_internal(std::string device_mode, std::uint64_t gen_id
     }
 }
 
-EngineStatus ChollimaEngine::status() const {
+EngineStatus StudioEngine::status() const {
     std::lock_guard<std::mutex> sl(status_mu_);
     return status_;
 }
 
-std::vector<std::pair<std::uint32_t, std::string>> ChollimaEngine::speakers() const {
-    // Try loading directly from speaker_id_map_44.csv if present, else built-in Chollima 44-speaker table
-    const auto csv_path = assets_dir_ / "speaker_id_map_44.csv";
-    if (fs::exists(csv_path)) {
-        std::ifstream in(csv_path);
-        std::string line;
-        std::vector<std::pair<std::uint32_t, std::string>> out;
-        bool header = true;
-        while (std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (header) { header = false; continue; }
-            std::vector<std::string> cols;
-            std::stringstream ss(line);
-            std::string col;
-            while (std::getline(ss, col, ',')) cols.push_back(col);
-            if (cols.size() >= 3) {
-                try {
-                    auto sid = static_cast<std::uint32_t>(std::stoul(cols[0]));
-                    std::string disp = !cols[2].empty() ? cols[2] : cols[1];
-                    out.emplace_back(sid, std::move(disp));
-                } catch (...) {}
-            }
-        }
-        if (!out.empty()) {
-            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            return out;
-        }
-    }
-    return default_speakers_list();
+std::vector<std::pair<std::uint32_t, std::string>> StudioEngine::speakers() const {
+    std::lock_guard<std::mutex> sl(status_mu_);
+    return cached_speakers_;
 }
 
-std::vector<std::string> ChollimaEngine::emotions() const {
-    std::vector<std::string> out;
-    for (auto sv : moss::Qwen3Talker::supported_emotions()) {
-        out.emplace_back(sv);
-    }
-    return out;
+std::vector<std::string> StudioEngine::emotions() const {
+    std::lock_guard<std::mutex> sl(status_mu_);
+    return cached_emotions_;
 }
 
-SynthOutput ChollimaEngine::synthesize(const SynthParams& p) {
+SynthOutput StudioEngine::synthesize(const SynthParams& p) {
     std::lock_guard<std::mutex> lock(synth_mu_);
-    if (!tokenizer_ || (!gpu_talker_ && !cpu_talker_)) {
-        throw std::runtime_error("Chollima FP16 engine is not loaded yet");
+    if (!handle_ || !plugin_.synthesize) {
+        throw std::runtime_error("Model engine is not loaded yet");
     }
 
-    moss::Qwen3GenerationOptions opt;
-    opt.speaker_id = p.speaker_id;
-    opt.emotion_id = p.emotion_id;
-    opt.energy = std::clamp(p.energy, 0.0f, 1.0f);
-    opt.style_strength = std::clamp(p.style_strength, 0.0f, 3.0f);
-    opt.max_frames = std::clamp(p.max_frames, 16u, 1500u);
-    opt.seed = p.seed;
-    opt.talker = moss::Sampling{p.temperature, p.top_p, p.top_k, p.repetition_penalty};
-    opt.subtalker = moss::Sampling{p.subtalker_temperature, p.subtalker_top_p, p.subtalker_top_k, 1.0f};
+    TtsSynthRequest req{};
+    req.text = p.text.c_str();
+    req.speaker_id = p.speaker_id;
+    req.emotion_id = p.emotion_id;
+    req.energy = p.energy;
+    req.style_strength = p.style_strength;
+    req.temperature = p.temperature;
+    req.top_p = p.top_p;
+    req.top_k = p.top_k;
+    req.repetition_penalty = p.repetition_penalty;
+    req.subtalker_temperature = p.subtalker_temperature;
+    req.subtalker_top_p = p.subtalker_top_p;
+    req.subtalker_top_k = p.subtalker_top_k;
+    req.max_frames = p.max_frames;
+    req.seed = p.seed;
 
-    const auto tokens = tokenizer_->encode(p.text);
-    const auto t0 = Clock::now();
-    const auto result = native_cpu_
-        ? cpu_talker_->generate(tokens, opt)
-        : gpu_talker_->generate(tokens, opt);
-    const auto t1 = Clock::now();
-    if (result.frames() == 0) {
-        throw std::runtime_error("Model ended without producing audio frames");
+    TtsSynthResult res{};
+    char err[512]{};
+    if (!plugin_.synthesize(handle_, &req, &res, err, sizeof(err))) {
+        throw std::runtime_error(err[0] ? err : "Synthesis failed");
     }
-
-    std::vector<float> wav = native_cpu_
-        ? cpu_decoder_->decode(result.codes, result.frames())
-        : gpu_decoder_->decode(result.codes, result.frames());
-    const auto t2 = Clock::now();
-
-    const std::uint32_t sr = native_cpu_ ? cpu_decoder_->sample_rate() : gpu_decoder_->sample_rate();
-    const std::uint32_t spf = native_cpu_ ? cpu_decoder_->samples_per_frame() : gpu_decoder_->samples_per_frame();
-    const double audio_sec = static_cast<double>(result.frames() * spf) / static_cast<double>(sr);
-    const double gen_sec = std::chrono::duration<double>(t1 - t0).count();
-    const double dec_sec = std::chrono::duration<double>(t2 - t1).count();
 
     SynthOutput out;
-    out.pcm = std::move(wav);
-    out.sample_rate = sr;
-    out.frames = result.frames();
-    out.duration = audio_sec;
-    out.gen_sec = gen_sec;
-    out.dec_sec = dec_sec;
-    out.rtf = audio_sec / std::max(1e-6, gen_sec + dec_sec);
-    out.ended = result.ended;
-    out.speaker_name = native_cpu_ ? cpu_talker_->speaker_name(p.speaker_id) : gpu_talker_->speaker_name(p.speaker_id);
-    const auto emos = moss::Qwen3Talker::supported_emotions();
-    out.emotion_name = (p.emotion_id < emos.size()) ? std::string(emos[p.emotion_id]) : "Neutral";
+    out.pcm.assign(res.pcm, res.pcm + res.pcm_len);
+    out.sample_rate = res.sample_rate;
+    out.frames = res.frames;
+    out.duration = res.duration;
+    out.gen_sec = res.gen_sec;
+    out.dec_sec = res.dec_sec;
+    out.rtf = res.rtf;
+    out.ended = res.ended != 0;
+    out.speaker_name = res.speaker_name;
+    out.emotion_name = res.emotion_name;
+    plugin_.free_result(&res);
     return out;
 }
 
-void ChollimaEngine::save_wav_pcm16(const fs::path& path,
-                                    const std::vector<float>& pcm,
-                                    std::uint32_t sample_rate) {
+void StudioEngine::save_wav_pcm16(const fs::path& path,
+                                  const std::vector<float>& pcm,
+                                  std::uint32_t sample_rate) {
     const auto length = static_cast<std::uint32_t>(pcm.size() * 2);
     std::ofstream out(path, std::ios::binary);
     out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -301,15 +308,17 @@ void ChollimaEngine::save_wav_pcm16(const fs::path& path,
     out.write("data", 4);
     put_le(out, length, 4);
 
-    const bool nearest = std::fegetround() == FE_TONEAREST;
-    std::array<std::uint16_t, 4096> buf;
-    std::span<const float> rem(pcm.data(), pcm.size());
-    while (!rem.empty()) {
-        const auto chunk = rem.first(std::min(rem.size(), buf.size()));
-        moss::encode_pcm16le(chunk, buf, nearest);
-        out.write(reinterpret_cast<const char*>(buf.data()),
-                  static_cast<std::streamsize>(2 * chunk.size()));
-        rem = rem.subspan(chunk.size());
+    std::array<std::int16_t, 4096> buf;
+    std::size_t off = 0;
+    while (off < pcm.size()) {
+        const std::size_t n = std::min(buf.size(), pcm.size() - off);
+        for (std::size_t i = 0; i < n; ++i) {
+            float v = std::clamp(pcm[off + i], -1.0f, 1.0f);
+            float scaled = std::clamp(v * 32768.0f, -32768.0f, 32767.0f);
+            buf[i] = static_cast<std::int16_t>(std::lrintf(scaled));
+        }
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(2 * n));
+        off += n;
     }
 }
 

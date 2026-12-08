@@ -16,10 +16,26 @@ struct ModelFileSpec {
     std::uint64_t expected_bytes;
 };
 
+struct ModelProfile {
+    std::string id;          // "chollima-fp16", "moss-int8", "moss-fp16"
+    std::string family;      // "chollima" | "moss"
+    std::string name;        // "Chollima" | "MOSS-TTS-PNY"
+    std::string precision;   // "fp16" | "int8"
+    std::string hf_repo;     // "ZDisket/Chollima" | "ZDisket/moss-tts-pny-vulkan"
+    std::string subdir;      // "chollima" | "moss"
+    double gpu_rtf = 0.0;
+    double cpu_rtf = 0.0;
+    double vram_gib = 0.0;
+    double gpu_ram_gib = 0.0;
+    double cpu_ram_gib = 0.0;
+    std::vector<ModelFileSpec> files;
+};
+
 struct DownloadProgress {
     bool active = false;
     bool done = false;
     bool cancelled = false;
+    std::string model_id;
     std::string error;
     std::string current_file;
     std::size_t file_index = 0;
@@ -33,29 +49,32 @@ struct DownloadProgress {
 
 class ModelDownloader {
 public:
-    explicit ModelDownloader(std::filesystem::path assets_dir);
+    ModelDownloader(std::filesystem::path chollima_dir, std::filesystem::path moss_dir);
     ~ModelDownloader();
 
-    static const std::vector<ModelFileSpec>& manifest();
-    static std::uint64_t total_manifest_bytes();
+    static const std::vector<ModelProfile>& profiles();
+    static const ModelProfile* find_profile(const std::string& id);
+    static std::uint64_t total_profile_bytes(const ModelProfile& p);
 
-    bool assets_ready() const;
-    std::size_t missing_count() const;
-    std::uint64_t missing_bytes() const;
+    std::filesystem::path dir_for(const std::string& model_id) const;
+    bool is_ready(const std::string& model_id) const;
+    std::size_t missing_count(const std::string& model_id) const;
+    std::uint64_t missing_bytes(const std::string& model_id) const;
 
-    void start(std::function<void()> on_complete);
+    void start(const std::string& model_id, std::function<void(const std::string&)> on_complete);
     void cancel();
     DownloadProgress progress() const;
 
 private:
-    void run(std::function<void()> on_complete);
+    void run(ModelProfile profile, std::function<void(const std::string&)> on_complete);
     bool download_one(const std::string& url,
                       const std::filesystem::path& final_path,
                       std::uint64_t expected_bytes,
                       std::uint64_t completed_before,
                       std::string& err_out);
 
-    std::filesystem::path assets_dir_;
+    std::filesystem::path chollima_dir_;
+    std::filesystem::path moss_dir_;
     mutable std::mutex mu_;
     DownloadProgress prog_;
     std::atomic<bool> cancel_req_{false};

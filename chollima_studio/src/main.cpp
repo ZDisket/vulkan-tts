@@ -15,7 +15,6 @@
 #include <iostream>
 #include <mutex>
 #include <random>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -157,9 +156,7 @@ private:
         std::error_code ec;
         fs::create_directories(outputs_dir_, ec);
         std::ofstream out(file_, std::ios::trunc);
-        for (const auto& it : items_) {
-            out << it.dump() << '\n';
-        }
+        for (const auto& it : items_) out << it.dump() << '\n';
     }
 
     fs::path outputs_dir_;
@@ -170,17 +167,29 @@ private:
 
 int run_app(const std::vector<std::string>& args) {
     const fs::path exe_dir = get_exe_dir(args.empty() ? nullptr : args[0].c_str());
-    fs::path assets_dir = exe_dir / "assets";
-    fs::path shaders_dir = exe_dir / "shaders";
+    fs::path chollima_dir = exe_dir / "assets" / "chollima";
+    fs::path moss_dir = exe_dir / "assets" / "moss";
+    fs::path chollima_shaders = exe_dir / "shaders" / "chollima";
+    fs::path moss_shaders = exe_dir / "shaders" / "moss";
     fs::path outputs_dir = exe_dir / "outputs";
     std::uint16_t preferred_port = 0;
     bool headless = false;
 
+    // Backward compatibility if someone placed Chollima files directly in assets/
+    std::error_code ec;
+    if (!fs::exists(chollima_dir / "qwen3-f16.bin", ec) && fs::exists(exe_dir / "assets" / "qwen3-f16.bin", ec)) {
+        chollima_dir = exe_dir / "assets";
+    }
+
     for (std::size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--assets" && i + 1 < args.size()) {
-            assets_dir = fs::path(args[++i]);
-        } else if (args[i] == "--shaders" && i + 1 < args.size()) {
-            shaders_dir = fs::path(args[++i]);
+        if ((args[i] == "--chollima-assets" || args[i] == "--assets") && i + 1 < args.size()) {
+            chollima_dir = fs::path(args[++i]);
+        } else if (args[i] == "--moss-assets" && i + 1 < args.size()) {
+            moss_dir = fs::path(args[++i]);
+        } else if (args[i] == "--chollima-shaders" && i + 1 < args.size()) {
+            chollima_shaders = fs::path(args[++i]);
+        } else if (args[i] == "--moss-shaders" && i + 1 < args.size()) {
+            moss_shaders = fs::path(args[++i]);
         } else if (args[i] == "--outputs" && i + 1 < args.size()) {
             outputs_dir = fs::path(args[++i]);
         } else if (args[i] == "--port" && i + 1 < args.size()) {
@@ -190,16 +199,23 @@ int run_app(const std::vector<std::string>& args) {
         }
     }
 
-    std::error_code ec;
     fs::create_directories(outputs_dir, ec);
 
-    studio::ModelDownloader downloader(assets_dir);
-    studio::ChollimaEngine engine(assets_dir, shaders_dir);
+    studio::ModelDownloader downloader(chollima_dir, moss_dir);
+    studio::StudioEngine engine(exe_dir, chollima_shaders, moss_shaders);
     HistoryStore history(outputs_dir);
 
-    // If Chollima FP16 assets are already present, load the in-process engine immediately
-    if (downloader.assets_ready()) {
-        engine.start_async("auto");
+    std::mutex sel_mu;
+    std::string active_model_id = "chollima-fp16";
+    std::string active_device_mode = "auto";
+
+    // Auto-load whichever model is already present locally (preferring Chollima FP16 first)
+    for (const auto& prof : studio::ModelDownloader::profiles()) {
+        if (downloader.is_ready(prof.id)) {
+            active_model_id = prof.id;
+            engine.load_async(prof.id, downloader.dir_for(prof.id), active_device_mode);
+            break;
+        }
     }
 
     studio::LoopbackHttpServer server;
@@ -211,7 +227,6 @@ int run_app(const std::vector<std::string>& args) {
             return resp;
         }
 
-        // Serve embedded single-file React Studio UI
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
             resp.content_type = "text/html; charset=utf-8";
             resp.body = std::string(studio::embedded_index_html());
@@ -220,25 +235,54 @@ int run_app(const std::vector<std::string>& args) {
 
         // GET /api/status
         if (req.method == "GET" && req.path == "/api/status") {
+            std::string cur_model;
+            {
+                std::lock_guard<std::mutex> lk(sel_mu);
+                cur_model = active_model_id;
+            }
             const auto dl = downloader.progress();
             const auto ws = engine.status();
+
             Json out = Json::object();
-            out["assets_ready"] = downloader.assets_ready();
-            out["assets_dir"] = assets_dir.string();
+            out["active_model_id"] = cur_model;
+            out["active_ready"] = downloader.is_ready(cur_model);
             out["outputs_dir"] = outputs_dir.string();
-            out["missing_count"] = static_cast<std::uint64_t>(downloader.missing_count());
-            out["missing_bytes"] = downloader.missing_bytes();
-            out["total_expected"] = studio::ModelDownloader::total_manifest_bytes();
 #ifdef _WIN32
             out["platform"] = "windows";
 #else
             out["platform"] = "linux";
 #endif
 
+            Json models = Json::array();
+            bool any_ready = false;
+            for (const auto& p : studio::ModelDownloader::profiles()) {
+                const bool rdy = downloader.is_ready(p.id);
+                if (rdy) any_ready = true;
+                Json jm = Json::object();
+                jm["id"] = p.id;
+                jm["family"] = p.family;
+                jm["name"] = p.name;
+                jm["precision"] = p.precision;
+                jm["hf_repo"] = p.hf_repo;
+                jm["ready"] = rdy;
+                jm["missing_bytes"] = downloader.missing_bytes(p.id);
+                jm["total_bytes"] = studio::ModelDownloader::total_profile_bytes(p);
+                jm["gpu_rtf"] = p.gpu_rtf;
+                jm["cpu_rtf"] = p.cpu_rtf;
+                jm["vram_gib"] = p.vram_gib;
+                jm["gpu_ram_gib"] = p.gpu_ram_gib;
+                jm["cpu_ram_gib"] = p.cpu_ram_gib;
+                jm["vocoder"] = "iSTFTNet3 48 kHz";
+                models.push_back(std::move(jm));
+            }
+            out["any_ready"] = any_ready;
+            out["models"] = std::move(models);
+
             Json jdl = Json::object();
             jdl["active"] = dl.active;
             jdl["done"] = dl.done;
             jdl["cancelled"] = dl.cancelled;
+            jdl["model_id"] = dl.model_id;
             jdl["error"] = dl.error;
             jdl["current_file"] = dl.current_file;
             jdl["file_index"] = static_cast<std::uint64_t>(dl.file_index);
@@ -253,6 +297,9 @@ int run_app(const std::vector<std::string>& args) {
             Json jw = Json::object();
             jw["ready"] = ws.ready;
             jw["starting"] = ws.starting;
+            jw["model_id"] = ws.model_id;
+            jw["model_name"] = ws.model_name;
+            jw["family"] = ws.family;
             jw["device"] = ws.device;
             jw["device_mode"] = ws.device_mode;
             jw["weights"] = ws.weights;
@@ -279,41 +326,87 @@ int run_app(const std::vector<std::string>& args) {
             return resp;
         }
 
-        // POST /api/download/start
+        // POST /api/model/select  { model_id, device? }
+        if (req.method == "POST" && req.path == "/api/model/select") {
+            auto body = Json::parse(req.body);
+            std::string mid = body.get("model_id") ? body.get("model_id")->as_string("chollima-fp16") : "chollima-fp16";
+            if (!studio::ModelDownloader::find_profile(mid)) {
+                resp.status = 400;
+                resp.body = "{\"ok\":false,\"error\":\"Unknown model profile\"}";
+                return resp;
+            }
+            std::string dev;
+            {
+                std::lock_guard<std::mutex> lk(sel_mu);
+                active_model_id = mid;
+                if (auto* dv = body.get("device")) {
+                    std::string d = dv->as_string("auto");
+                    if (d == "auto" || d == "gpu" || d == "cpu") active_device_mode = d;
+                }
+                dev = active_device_mode;
+            }
+            if (downloader.is_ready(mid)) {
+                engine.load_async(mid, downloader.dir_for(mid), dev);
+            }
+            resp.body = "{\"ok\":true}";
+            return resp;
+        }
+
+        // POST /api/download/start  { model_id }
         if (req.method == "POST" && req.path == "/api/download/start") {
-            downloader.start([&engine]() {
-                engine.start_async("auto");
+            auto body = req.body.empty() ? Json::object() : Json::parse(req.body);
+            std::string mid;
+            {
+                std::lock_guard<std::mutex> lk(sel_mu);
+                mid = body.get("model_id") ? body.get("model_id")->as_string(active_model_id) : active_model_id;
+                if (studio::ModelDownloader::find_profile(mid)) {
+                    active_model_id = mid;
+                }
+            }
+            if (!studio::ModelDownloader::find_profile(mid)) {
+                resp.status = 400;
+                resp.body = "{\"ok\":false,\"error\":\"Unknown model profile\"}";
+                return resp;
+            }
+            downloader.start(mid, [&](const std::string& finished_id) {
+                std::string dev;
+                {
+                    std::lock_guard<std::mutex> lk(sel_mu);
+                    active_model_id = finished_id;
+                    dev = active_device_mode;
+                }
+                engine.load_async(finished_id, downloader.dir_for(finished_id), dev);
             });
-            Json out = Json::object();
-            out["ok"] = true;
-            resp.body = out.dump();
+            resp.body = "{\"ok\":true}";
             return resp;
         }
 
         // POST /api/download/cancel
         if (req.method == "POST" && req.path == "/api/download/cancel") {
             downloader.cancel();
-            Json out = Json::object();
-            out["ok"] = true;
-            resp.body = out.dump();
+            resp.body = "{\"ok\":true}";
             return resp;
         }
 
-        // POST /api/worker/config
+        // POST /api/worker/config  { device }
         if (req.method == "POST" && req.path == "/api/worker/config") {
             auto body = Json::parse(req.body);
             std::string dev = body.get("device") ? body.get("device")->as_string("auto") : "auto";
             if (dev != "auto" && dev != "gpu" && dev != "cpu") dev = "auto";
-            if (downloader.assets_ready()) {
-                engine.start_async(dev);
+            std::string mid;
+            {
+                std::lock_guard<std::mutex> lk(sel_mu);
+                active_device_mode = dev;
+                mid = active_model_id;
             }
-            Json out = Json::object();
-            out["ok"] = true;
-            resp.body = out.dump();
+            if (downloader.is_ready(mid)) {
+                engine.load_async(mid, downloader.dir_for(mid), dev);
+            }
+            resp.body = "{\"ok\":true}";
             return resp;
         }
 
-        // POST /api/synthesize (1, 3, or 5 takes in-process!)
+        // POST /api/synthesize
         if (req.method == "POST" && req.path == "/api/synthesize") {
             auto body = Json::parse(req.body);
             studio::SynthParams base;
@@ -338,26 +431,25 @@ int run_app(const std::vector<std::string>& args) {
 
             const std::int64_t req_seed = body.get("seed") ? body.get("seed")->as_int(-1) : -1;
             const int n_takes = std::clamp<int>(body.get("takes") ? static_cast<int>(body.get("takes")->as_int(1)) : 1, 1, 5);
+            const auto st = engine.status();
 
             Json takes_arr = Json::array();
             for (int t = 0; t < n_takes; ++t) {
                 studio::SynthParams p = base;
-                if (req_seed < 0) {
-                    p.seed = random_seed();
-                } else {
-                    p.seed = static_cast<std::uint64_t>(req_seed) + static_cast<std::uint64_t>(t);
-                }
+                p.seed = (req_seed < 0) ? random_seed() : (static_cast<std::uint64_t>(req_seed) + static_cast<std::uint64_t>(t));
 
                 auto synth = engine.synthesize(p);
                 const auto ts = unix_now_ms();
                 const std::string id = "clip_" + std::to_string(ts) + "_" + std::to_string(p.seed);
                 const std::string filename = id + ".wav";
-                studio::ChollimaEngine::save_wav_pcm16(outputs_dir / filename, synth.pcm, synth.sample_rate);
+                studio::StudioEngine::save_wav_pcm16(outputs_dir / filename, synth.pcm, synth.sample_rate);
 
                 Json item = Json::object();
                 item["id"] = id;
                 item["filename"] = filename;
                 item["audio_url"] = "/api/audio/" + filename;
+                item["model_id"] = st.model_id;
+                item["model_name"] = st.model_name + " (" + st.weights + ")";
                 item["text"] = p.text;
                 item["speaker_id"] = p.speaker_id;
                 item["speaker"] = synth.speaker_name;
@@ -386,7 +478,7 @@ int run_app(const std::vector<std::string>& args) {
             return resp;
         }
 
-        // POST /api/script/synthesize (multi-speaker in-RAM float PCM stitching!)
+        // POST /api/script/synthesize
         if (req.method == "POST" && req.path == "/api/script/synthesize") {
             auto body = Json::parse(req.body);
             const auto* jlines = body.get("lines");
@@ -423,7 +515,7 @@ int run_app(const std::vector<std::string>& args) {
                 out_sr = synth.sample_rate;
 
                 const std::string line_fn = "script_" + std::to_string(batch_ts) + "_line" + std::to_string(idx + 1) + ".wav";
-                studio::ChollimaEngine::save_wav_pcm16(outputs_dir / line_fn, synth.pcm, out_sr);
+                studio::StudioEngine::save_wav_pcm16(outputs_dir / line_fn, synth.pcm, out_sr);
 
                 if (!combined_pcm.empty() && gap_ms > 0) {
                     const std::size_t gap_samples = (static_cast<std::size_t>(out_sr) * static_cast<std::size_t>(gap_ms)) / 1000u;
@@ -446,7 +538,7 @@ int run_app(const std::vector<std::string>& args) {
             }
 
             const std::string master_fn = "dialogue_" + std::to_string(batch_ts) + ".wav";
-            studio::ChollimaEngine::save_wav_pcm16(outputs_dir / master_fn, combined_pcm, out_sr);
+            studio::StudioEngine::save_wav_pcm16(outputs_dir / master_fn, combined_pcm, out_sr);
             const double total_dur = static_cast<double>(combined_pcm.size()) / static_cast<double>(out_sr);
 
             Json out = Json::object();
@@ -488,9 +580,7 @@ int run_app(const std::vector<std::string>& args) {
         if (req.method == "DELETE" && req.path.rfind("/api/history/", 0) == 0) {
             std::string id = url_decode(req.path.substr(13));
             history.remove(id);
-            Json out = Json::object();
-            out["ok"] = true;
-            resp.body = out.dump();
+            resp.body = "{\"ok\":true}";
             return resp;
         }
 
@@ -543,13 +633,11 @@ int run_app(const std::vector<std::string>& args) {
     }
 
     const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/";
-    if (!headless && studio::run_native_webview(url, "Chollima Studio — 48 kHz FP16", exe_dir)) {
+    if (!headless && studio::run_native_webview(url, "Chollima Studio — 48 kHz Vulkan TTS", exe_dir)) {
         // Native Windows WebView2 window closed cleanly
     } else {
         std::cout << "Chollima Studio running at " << url << " (Press Ctrl+C to stop)" << std::endl;
-        if (!headless) {
-            studio::native_open_browser(url);
-        }
+        if (!headless) studio::native_open_browser(url);
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         while (!g_stop_signal.load()) {

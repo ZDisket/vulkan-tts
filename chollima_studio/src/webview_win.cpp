@@ -175,11 +175,20 @@ bool run_native_webview(const std::string& url,
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HICON hIconBig = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON hIconSm = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
+    wc.hIcon = hIconBig;
+    wc.hIconSm = hIconSm;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.lpszClassName = L"ChollimaStudioWindow";
