@@ -14,6 +14,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidSock = INVALID_SOCKET;
 inline void close_socket(NativeSocket s) { closesocket(s); }
@@ -146,9 +147,39 @@ void LoopbackHttpServer::accept_loop() {
             if (!running_.load()) break;
             continue;
         }
+#ifdef _WIN32
+        // Use an explicit 16 MiB stack reserve on Windows so deep Vulkan driver
+        // shader compilation (nvoglv64.dll) inside synthesis requests never overflows.
+        struct ClientArg {
+            LoopbackHttpServer* self;
+            std::intptr_t sock;
+        };
+        auto* arg = new ClientArg{this, static_cast<std::intptr_t>(c)};
+        HANDLE th = CreateThread(
+            nullptr,
+            16u * 1024u * 1024u,
+            [](LPVOID param) -> DWORD {
+                auto* a = static_cast<ClientArg*>(param);
+                auto* self = a->self;
+                const auto sock = a->sock;
+                delete a;
+                self->handle_client(sock);
+                return 0;
+            },
+            arg,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            delete arg;
+            close_socket(c);
+        }
+#else
         std::thread([this, sock = static_cast<std::intptr_t>(c)]() {
             handle_client(sock);
         }).detach();
+#endif
     }
 }
 
@@ -221,6 +252,10 @@ void LoopbackHttpServer::handle_client(std::intptr_t sock_raw) {
         resp.status = 500;
         resp.content_type = "application/json; charset=utf-8";
         resp.body = std::string("{\"ok\":false,\"error\":\"") + e.what() + "\"}";
+    } catch (...) {
+        resp.status = 500;
+        resp.content_type = "application/json; charset=utf-8";
+        resp.body = "{\"ok\":false,\"error\":\"Unexpected internal error during request\"}";
     }
 
     if (!resp.file_path.empty()) {

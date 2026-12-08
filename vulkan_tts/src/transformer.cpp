@@ -1850,7 +1850,11 @@ struct Transformer::Impl {
             }
         }
         const bool packed_hardware = gpu.supports_packed_matrix_tiles();
+#ifdef _WIN32
+        const bool verified_overlap = false;
+#else
         const bool verified_overlap = verified_audio(graph.audio) && opts.codebooks == codebook_count && packed_hardware;
+#endif
         const bool host_overlap = packed_hardware && opts.audio.temperature > 0.0f &&
                                   (opts.codebooks == 4 || opts.codebooks == 8);
         // The sampled paths without channel overlap can reuse a command buffer

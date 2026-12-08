@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ChollimaStudio VERSION 1.1.0 LANGUAGES CXX)
+project(ChollimaStudio VERSION 1.1.1 LANGUAGES CXX)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BUILD_TESTING OFF CACHE BOOL "Disable unit tests when building Studio" FORCE)
@@ -112,7 +112,7 @@ if(WIN32)
     target_link_libraries(ChollimaStudio PRIVATE
         user32 gdi32 ole32 shell32 comdlg32 shlwapi winhttp ws2_32 uuid)
     if(MINGW)
-        target_link_options(ChollimaStudio PRIVATE -mwindows -municode -static)
+        target_link_options(ChollimaStudio PRIVATE -mwindows -municode -static -Wl,--stack,16777216)
     endif()
 
     add_custom_command(TARGET ChollimaStudio POST_BUILD

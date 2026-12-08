@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -116,6 +117,7 @@ private:
     std::atomic<std::uint64_t> load_gen_{0};
     std::thread loader_thread_;
 
+    std::map<std::string, LoadedPlugin> plugin_cache_;
     LoadedPlugin plugin_;
     TtsEngineHandle* handle_ = nullptr;
 };

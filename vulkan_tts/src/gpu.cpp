@@ -1988,6 +1988,13 @@ void Gpu::start_pipeline_prewarm(std::span<const PipelineRequest> shaders) {
 }
 
 void Gpu::start_pipeline_prewarm(std::span<const PipelineRequest> shaders, PipelinePrewarmUse use) {
+#ifdef _WIN32
+    // Avoid concurrent background vkCreateComputePipelines on Windows WDDM drivers;
+    // pipelines compile cleanly on first use and stay cached for subsequent runs.
+    static_cast<void>(shaders);
+    static_cast<void>(use);
+    return;
+#endif
     auto& attempted = use == PipelinePrewarmUse::CodecProjection ? impl_->codec_projection_prewarm_attempted
                                                                : impl_->pipeline_prewarm_attempted;
     if (attempted || impl_->pipeline_prewarm || !hardware_gpu(impl_->context->properties.deviceType) ||
@@ -2066,7 +2073,11 @@ void Gpu::prepare_projection(const Tensor& weights) {
 }
 
 bool Gpu::can_prewarm_pipelines() const noexcept {
+#ifdef _WIN32
+    return false;
+#else
     return supports_packed_matrix_tiles() && impl_->cached.empty() && std::thread::hardware_concurrency() >= 4;
+#endif
 }
 
 void Gpu::prepare_projections(std::span<const Tensor* const> weights, std::span<const PipelineRequest> shaders) {

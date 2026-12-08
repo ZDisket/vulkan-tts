@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -118,6 +119,9 @@ TTS_PLUGIN_EXPORT TtsEngineHandle* tts_create(
     } catch (const std::exception& e) {
         copy_str(err_buf, err_cap, e.what());
         return nullptr;
+    } catch (...) {
+        copy_str(err_buf, err_cap, "Unknown internal error initializing MOSS-TTS engine");
+        return nullptr;
     }
 }
 
@@ -161,8 +165,19 @@ TTS_PLUGIN_EXPORT int tts_synthesize(
     if (!h || !req || !out) return 0;
     std::memset(out, 0, sizeof(*out));
     try {
+        uint32_t spk_id = req->speaker_id;
+        const auto& spk_list = h->tokenizer->speakers();
+        bool valid_spk = false;
+        for (const auto& s : spk_list) {
+            if (s.id == spk_id) { valid_spk = true; break; }
+        }
+        if (!valid_spk && !spk_list.empty()) {
+            // Clamp gracefully if user switched from 44-speaker Chollima (e.g. Announcer #43) to 43-speaker MOSS
+            spk_id = std::min<uint32_t>(spk_id, static_cast<uint32_t>(spk_list.size() - 1));
+        }
+
         moss::GenerationOptions opt;
-        opt.speaker = req->speaker_id;
+        opt.speaker = spk_id;
         opt.emotion = std::min<uint32_t>(req->emotion_id, static_cast<uint32_t>(kMossEmotions.size() - 1));
         opt.energy = std::clamp(req->energy, 0.0f, 1.0f);
         opt.codebooks = 32;
@@ -173,22 +188,59 @@ TTS_PLUGIN_EXPORT int tts_synthesize(
 
         const auto prompt = h->tokenizer->prompt(req->text ? req->text : "", "en");
         moss::FrameNotification notification;
+#ifndef _WIN32
         if (!h->native_cpu && h->gpu_audio && h->weights_name == "int8" && opt.max_frames >= 8 &&
             h->gpu->supports_packed_matrix_tiles()) {
             notification = {moss::AudioDecoder::projection_warmup_frames,
                             [h] { h->gpu_audio->prewarm_codec_projection(); }};
         }
+#endif
 
         const auto t0 = Clock::now();
-        const auto result = h->native_cpu
-            ? h->cpu_transformer->generate(prompt, opt)
-            : h->gpu_transformer->generate(prompt, opt, notification);
+        moss::GeneratedCodes result;
+        if (h->native_cpu) {
+            result = h->cpu_transformer->generate(prompt, opt);
+        } else {
+            try {
+                result = h->gpu_transformer->generate(prompt, opt, notification);
+            } catch (const moss::GpuOutOfMemory&) {
+                h->gpu->clear_resident();
+                result = h->gpu_transformer->generate(prompt, opt, {});
+            } catch (const moss::GpuAllocationLimit&) {
+                h->gpu->clear_resident();
+                result = h->gpu_transformer->generate(prompt, opt, {});
+            }
+        }
         const auto t1 = Clock::now();
         if (result.frames() == 0) throw std::runtime_error("Model ended without producing audio");
 
-        std::vector<float> wav = h->native_cpu
-            ? h->cpu_audio->decode(result.codes, result.frames(), result.codebooks)
-            : h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, false);
+        std::vector<float> wav;
+        if (h->native_cpu) {
+            wav = h->cpu_audio->decode(result.codes, result.frames(), result.codebooks);
+        } else {
+            // Port MOSS CLI's VRAM pressure & OOM recovery (vulkan_tts/src/main.cpp)
+            constexpr std::size_t codec_headroom_bytes = 2304ull << 20;
+            const auto avail = h->gpu->device_local_headroom();
+            const bool tight_vram = (avail > 0 && avail < codec_headroom_bytes);
+            if (tight_vram) {
+                h->gpu->clear_resident();
+            }
+            try {
+                wav = h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, tight_vram);
+            } catch (const moss::GpuOutOfMemory&) {
+                h->gpu->clear_resident();
+                wav = h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, true);
+            } catch (const moss::GpuResourceUnavailable&) {
+                h->gpu->clear_resident();
+                wav = h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, true);
+            } catch (const moss::GpuAllocationLimit&) {
+                h->gpu->clear_resident();
+                wav = h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, true);
+            } catch (const std::bad_alloc&) {
+                h->gpu->clear_resident();
+                wav = h->gpu_audio->decode(result.codes, result.frames(), result.codebooks, true);
+            }
+        }
         const auto t2 = Clock::now();
 
         const uint32_t sr = moss::AudioDecoder::sample_rate;
@@ -207,9 +259,9 @@ TTS_PLUGIN_EXPORT int tts_synthesize(
         out->rtf = audio_sec / std::max(1e-6, gen_sec + dec_sec);
         out->ended = result.ended ? 1 : 0;
 
-        std::string spk = "Speaker #" + std::to_string(req->speaker_id);
-        for (const auto& s : h->tokenizer->speakers()) {
-            if (s.id == req->speaker_id) { spk = s.name; break; }
+        std::string spk = "Speaker #" + std::to_string(spk_id);
+        for (const auto& s : spk_list) {
+            if (s.id == spk_id) { spk = s.name; break; }
         }
         copy_str(out->speaker_name, sizeof(out->speaker_name), spk);
         copy_str(out->emotion_name, sizeof(out->emotion_name),
@@ -217,6 +269,9 @@ TTS_PLUGIN_EXPORT int tts_synthesize(
         return 1;
     } catch (const std::exception& e) {
         copy_str(err_buf, err_cap, e.what());
+        return 0;
+    } catch (...) {
+        copy_str(err_buf, err_cap, "Unknown internal error during MOSS-TTS synthesis");
         return 0;
     }
 }

@@ -10,6 +10,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -36,6 +39,76 @@ using studio::HttpResponse;
 using studio::Json;
 
 std::atomic<bool> g_stop_signal{false};
+
+std::mutex g_log_mu;
+std::filesystem::path g_log_path;
+std::filesystem::path g_crash_path;
+char g_last_stage[256] = "init";
+
+void set_last_stage(const std::string& msg) {
+    const std::size_t n = std::min<std::size_t>(msg.size(), sizeof(g_last_stage) - 1);
+    std::memcpy(g_last_stage, msg.data(), n);
+    g_last_stage[n] = '\0';
+}
+
+void studio_log(const std::string& msg) {
+    set_last_stage(msg);
+    std::lock_guard<std::mutex> lock(g_log_mu);
+    if (g_log_path.empty()) return;
+    std::ofstream out(g_log_path, std::ios::app);
+    if (!out) return;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    out << "[" << ms << "] " << msg << '\n';
+}
+
+void on_terminate() {
+    if (!g_crash_path.empty()) {
+        std::ofstream out(g_crash_path, std::ios::app);
+        if (out) {
+            out << "=== Chollima Studio std::terminate ===\n"
+                << "Last stage: " << g_last_stage << "\n";
+        }
+    }
+    std::abort();
+}
+
+#ifdef _WIN32
+LONG WINAPI studio_unhandled_exception_filter(EXCEPTION_POINTERS* ep) {
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    const void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    char mod_path[MAX_PATH] = "unknown";
+    std::uintptr_t rva = 0;
+    if (addr) {
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(addr), &mod) && mod) {
+            GetModuleFileNameA(mod, mod_path, MAX_PATH);
+            rva = reinterpret_cast<std::uintptr_t>(addr) - reinterpret_cast<std::uintptr_t>(mod);
+        }
+    }
+    char report[1024]{};
+    std::snprintf(
+        report, sizeof(report),
+        "Chollima Studio encountered a fatal error.\n\n"
+        "Exception: 0x%08lX\n"
+        "Module: %s (+0x%llX)\n"
+        "Address: 0x%llX\n"
+        "Last stage: %s\n",
+        static_cast<unsigned long>(code),
+        mod_path,
+        static_cast<unsigned long long>(rva),
+        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(addr)),
+        g_last_stage);
+    if (!g_crash_path.empty()) {
+        std::ofstream out(g_crash_path, std::ios::app);
+        if (out) out << "=== Crash Report ===\n" << report << "\n";
+    }
+    MessageBoxA(nullptr, report, "Chollima Studio — Crash Report", MB_OK | MB_ICONERROR);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
 
 void on_signal(int) {
     g_stop_signal.store(true);
@@ -200,6 +273,13 @@ int run_app(const std::vector<std::string>& args) {
     }
 
     fs::create_directories(outputs_dir, ec);
+    g_log_path = outputs_dir / "chollima_studio.log";
+    g_crash_path = outputs_dir / "crash.log";
+    std::set_terminate(on_terminate);
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(studio_unhandled_exception_filter);
+#endif
+    studio_log("startup");
 
     studio::ModelDownloader downloader(chollima_dir, moss_dir);
     studio::StudioEngine engine(exe_dir, chollima_shaders, moss_shaders);
@@ -346,6 +426,7 @@ int run_app(const std::vector<std::string>& args) {
                 dev = active_device_mode;
             }
             if (downloader.is_ready(mid)) {
+                studio_log("load_model:" + mid + ":" + dev);
                 engine.load_async(mid, downloader.dir_for(mid), dev);
             }
             resp.body = "{\"ok\":true}";
@@ -400,6 +481,7 @@ int run_app(const std::vector<std::string>& args) {
                 mid = active_model_id;
             }
             if (downloader.is_ready(mid)) {
+                studio_log("load_model:" + mid + ":" + dev);
                 engine.load_async(mid, downloader.dir_for(mid), dev);
             }
             resp.body = "{\"ok\":true}";
@@ -438,7 +520,11 @@ int run_app(const std::vector<std::string>& args) {
                 studio::SynthParams p = base;
                 p.seed = (req_seed < 0) ? random_seed() : (static_cast<std::uint64_t>(req_seed) + static_cast<std::uint64_t>(t));
 
+                studio_log("synth_start:" + st.model_id + ":spk=" + std::to_string(p.speaker_id) +
+                           ":emo=" + std::to_string(p.emotion_id) + ":len=" + std::to_string(p.text.size()));
                 auto synth = engine.synthesize(p);
+                studio_log("synth_ok:" + st.model_id + ":frames=" + std::to_string(synth.frames) +
+                           ":rtf=" + std::to_string(synth.rtf));
                 const auto ts = unix_now_ms();
                 const std::string id = "clip_" + std::to_string(ts) + "_" + std::to_string(p.seed);
                 const std::string filename = id + ".wav";
@@ -495,6 +581,7 @@ int run_app(const std::vector<std::string>& args) {
             std::uint32_t out_sr = 48000;
             Json lines_out = Json::array();
             const auto batch_ts = unix_now_ms();
+            const auto st = engine.status();
 
             std::size_t idx = 0;
             for (const auto& jl : jlines->as_array()) {
@@ -511,7 +598,11 @@ int run_app(const std::vector<std::string>& args) {
                 const std::int64_t lseed = jl.get("seed") ? jl.get("seed")->as_int(-1) : -1;
                 p.seed = (lseed < 0) ? random_seed() : static_cast<std::uint64_t>(lseed);
 
+                studio_log("synth_start:" + st.model_id + ":spk=" + std::to_string(p.speaker_id) +
+                           ":emo=" + std::to_string(p.emotion_id) + ":len=" + std::to_string(p.text.size()));
                 auto synth = engine.synthesize(p);
+                studio_log("synth_ok:" + st.model_id + ":frames=" + std::to_string(synth.frames) +
+                           ":rtf=" + std::to_string(synth.rtf));
                 out_sr = synth.sample_rate;
 
                 const std::string line_fn = "script_" + std::to_string(batch_ts) + "_line" + std::to_string(idx + 1) + ".wav";

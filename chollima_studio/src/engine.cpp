@@ -76,14 +76,11 @@ void StudioEngine::unload_locked() {
         plugin_.destroy(handle_);
         handle_ = nullptr;
     }
-    if (plugin_.lib) {
-#ifdef _WIN32
-        FreeLibrary(static_cast<HMODULE>(plugin_.lib));
-#else
-        dlclose(plugin_.lib);
-#endif
-        plugin_ = LoadedPlugin{};
-    }
+    // Keep plugin DLLs loaded in plugin_cache_ for process lifetime so we never
+    // call FreeLibrary() on a DLL with a live static ThreadPool (which deadlocks
+    // the Windows Loader Lock in DllMain). plugin_.destroy() already frees 100%
+    // of VRAM, mapped files, and model state.
+    plugin_ = LoadedPlugin{};
 }
 
 void StudioEngine::shutdown() {
@@ -97,6 +94,9 @@ void StudioEngine::shutdown() {
 }
 
 StudioEngine::LoadedPlugin StudioEngine::open_plugin(const std::string& family) {
+    if (auto it = plugin_cache_.find(family); it != plugin_cache_.end()) {
+        return it->second;
+    }
     const std::string base = (family == "moss") ? "moss_engine" : "chollima_engine";
 #ifdef _WIN32
     const fs::path lib_path = exe_dir_ / (base + ".dll");
@@ -134,6 +134,7 @@ StudioEngine::LoadedPlugin StudioEngine::open_plugin(const std::string& family) 
     pl.get_emotions = reinterpret_cast<PfnTtsGetEmotions>(sym("tts_get_emotions"));
     pl.synthesize = reinterpret_cast<PfnTtsSynthesize>(sym("tts_synthesize"));
     pl.free_result = reinterpret_cast<PfnTtsFreeResult>(sym("tts_free_result"));
+    plugin_cache_[family] = pl;
     return pl;
 }
 
@@ -228,6 +229,12 @@ void StudioEngine::load_internal(std::string model_id,
         status_.ready = false;
         status_.starting = false;
         status_.error = e.what();
+    } catch (...) {
+        unload_locked();
+        std::lock_guard<std::mutex> sl(status_mu_);
+        status_.ready = false;
+        status_.starting = false;
+        status_.error = "Unexpected internal error while loading model";
     }
 }
 

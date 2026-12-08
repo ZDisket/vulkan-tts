@@ -754,10 +754,16 @@ export default function App() {
     'Fearful', 'Surprised', 'Disgusted', 'Whispering', 'Nonverbal', 'Shouting',
   ];
 
-  // Clamp emotionId cleanly if switching between 11-emotion Chollima & 12-emotion MOSS
+  // Clamp emotionId & speakerId cleanly when switching between Chollima (44 spk, 11 emo) & MOSS (43 spk, 12 emo)
   useEffect(() => {
     if (emotionId >= emotions.length) setEmotionId(0);
   }, [emotions.length, emotionId]);
+
+  useEffect(() => {
+    if (speakers.length > 0 && !speakers.some((s) => s.id === speakerId)) {
+      setSpeakerId(speakers.some((s) => s.id === 31) ? 31 : speakers[0].id);
+    }
+  }, [speakers, speakerId]);
 
   const activeEmotionName = emotions[emotionId] || 'Neutral';
   const activeAccent = EMOTION_COLORS[activeEmotionName] || '#4f46e5';

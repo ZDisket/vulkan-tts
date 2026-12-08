@@ -114,6 +114,9 @@ TTS_PLUGIN_EXPORT TtsEngineHandle* tts_create(
     } catch (const std::exception& e) {
         copy_str(err_buf, err_cap, e.what());
         return nullptr;
+    } catch (...) {
+        copy_str(err_buf, err_cap, "Unknown internal error initializing Chollima engine");
+        return nullptr;
     }
 }
 
@@ -213,6 +216,9 @@ TTS_PLUGIN_EXPORT int tts_synthesize(
         return 1;
     } catch (const std::exception& e) {
         copy_str(err_buf, err_cap, e.what());
+        return 0;
+    } catch (...) {
+        copy_str(err_buf, err_cap, "Unknown internal error during Chollima synthesis");
         return 0;
     }
 }
