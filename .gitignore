@@ -38,3 +38,13 @@ logs/
 wandb/
 qwen3_sft/data/
 qwen3_sft/runs/
+
+# Frontend & GUI build outputs
+node_modules/
+**/node_modules/
+chollima_studio/frontend/dist/
+chollima_studio/dist_win/
+chollima_studio/previews/
+chollima_studio/third_party/webview2/
+outputs/
+**/outputs/

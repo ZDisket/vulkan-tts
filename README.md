@@ -17,6 +17,7 @@ Ready-to-run Vulkan/CPU weight packs (FP16 + INT8) are hosted on Hugging Face:
 
 | Directory | Model | Pretrained Vulkan Weights (Hugging Face) |
 | --- | --- | --- |
+| [`chollima_studio/`](chollima_studio/) | **Chollima Studio GUI** (Windows WebView2 & Linux desktop app, in-process FP16 + 48 kHz iSTFTNet3, runtime HF downloader, `magma` spectrogram, multi-take & dialogue script modes) | [`ZDisket/Chollima`](https://huggingface.co/ZDisket/Chollima) |
 | [`qwen3_vulkan_tts/`](qwen3_vulkan_tts/) | **Qwen3-TTS-12Hz-0.6B** (44 speakers, 11 emotions + continuous energy via MOSS-style AdaRMSNorm, 48 kHz iSTFTNet3 / 24 kHz BigVGAN decoder) | [`ZDisket/Chollima`](https://huggingface.co/ZDisket/Chollima) |
 | [`vulkan_tts/`](vulkan_tts/) | **MOSS-TTS** (global + local transformer, MOSS audio codec prefix, 48 kHz iSTFTNet vocoder) | [`ZDisket/moss-tts-pny-vulkan`](https://huggingface.co/ZDisket/moss-tts-pny-vulkan) |
 | [`qwen3_sft/`](qwen3_sft/) | Conditioned Qwen3-TTS SFT & data preparation scripts (AdaRMSNorm + `EmotionConditioner`) | — |
@@ -57,6 +58,19 @@ sudo apt install g++ cmake ninja-build libvulkan-dev glslang-tools
 # Optional: SPIR-V validation and software Vulkan
 sudo apt install spirv-tools mesa-vulkan-drivers
 ```
+
+### Build & Run Chollima Studio GUI (`chollima_studio`)
+
+Prebuilt **Windows x64** and **Linux x64** bundles are available on the [Releases page](https://github.com/ZDisket/vulkan-tts/releases) (weights download automatically from Hugging Face on first run). To build from source:
+
+```sh
+cd chollima_studio
+cmake -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux --target ChollimaStudio -j
+./build/linux/ChollimaStudio
+```
+
+See [`chollima_studio/README.md`](chollima_studio/README.md) for Windows x64 cross-compilation and frontend customization instructions.
 
 ### Build & Run Qwen3-TTS (`qwen3_vulkan_tts`)
 
