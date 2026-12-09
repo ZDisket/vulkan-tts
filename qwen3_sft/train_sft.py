@@ -62,7 +62,7 @@ def make_length_bucketed_batches(rows: list[dict], batch_size: int, rng: random.
     return batches
 
 
-def save_checkpoint(model: ConditionedQwen3TTS, save_dir: Path, meta: dict):
+def save_checkpoint(model: ConditionedQwen3TTS, save_dir: Path, meta: dict, base_model_dir: Path):
     save_dir.mkdir(parents=True, exist_ok=True)
     # Save inference + conditioning weights (and aux heads for resume) in safetensors
     sd = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
@@ -70,7 +70,7 @@ def save_checkpoint(model: ConditionedQwen3TTS, save_dir: Path, meta: dict):
     (save_dir / "conditioning_config.json").write_text(json.dumps(meta, indent=2))
     # Copy tokenizer & config files once so checkpoint dir is self-contained
     for fname in ("config.json", "generation_config.json", "merges.txt", "vocab.json", "tokenizer_config.json", "preprocessor_config.json"):
-        src = BASE_MODEL_DIR / fname
+        src = base_model_dir / fname
         dst = save_dir / fname
         if src.is_file() and not dst.exists():
             shutil.copy2(src, dst)
@@ -80,10 +80,10 @@ def save_checkpoint(model: ConditionedQwen3TTS, save_dir: Path, meta: dict):
 
 
 @torch.no_grad()
-def run_validation(model: ConditionedQwen3TTS, val_rows: list[dict], flat_codes: np.ndarray, batch_size: int, aux_weight: float):
+def run_validation(model: ConditionedQwen3TTS, val_rows: list[dict], flat_codes: np.ndarray, batch_size: int, aux_weight: float, max_batch_tokens: int = 1600):
     model.eval()
     rng = random.Random(0)
-    batches = make_length_bucketed_batches(val_rows, batch_size, rng, shuffle=False)
+    batches = make_length_bucketed_batches(val_rows, batch_size, rng, shuffle=False, max_batch_tokens=max_batch_tokens)
     totals = {k: 0.0 for k in ("loss", "talker_loss", "subtalker_loss", "aux_loss", "aux_emotion_loss", "aux_energy_loss", "aux_prompt_acc", "aux_audio_acc")}
     count = 0
     for b_idxs in batches:
@@ -126,7 +126,11 @@ def generate_eval_samples(
     for tag, spk_id, emo_id, energy, text in sample_specs:
         t_ids = text_tok.encode(text, add_special_tokens=False)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            codes = model.generate_codes(t_ids, spk_id, emo_id, energy, max_new_tokens=200)
+            codes = model.generate_codes(
+                t_ids, spk_id, emo_id, energy,
+                max_new_tokens=200, temperature=0.9, top_p=1.0, top_k=50,
+                subtalker_temperature=0.9, subtalker_top_p=1.0, subtalker_top_k=50,
+            )
         if codes.shape[0] > 0:
             wavs, sr = speech_tok.decode([{"audio_codes": codes.to("cuda")}])
             wav_path = sample_dir / f"{tag}.wav"
@@ -140,12 +144,16 @@ def generate_eval_samples(
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--base-model-dir", type=Path, default=BASE_MODEL_DIR)
+    ap.add_argument("--base-model-name", default="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
     ap.add_argument("--run-name", default="qwen3-0p6b-base-pny-44spk-11emo-10ep")
     ap.add_argument("--wandb-project", default="Qwen3-TTS-PNY")
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--max-batch-tokens", type=int, default=1600)
+    ap.add_argument("--grad-checkpointing", action="store_true")
     ap.add_argument("--base-lr", type=float, default=2e-5)
     ap.add_argument("--fresh-lr", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=0.05)
@@ -178,7 +186,7 @@ def main():
     print(f"Train clips: {len(train_rows)} | Val clips: {len(val_rows)} | Output: {out_dir}", flush=True)
 
     model = ConditionedQwen3TTS(
-        base_model_dir=BASE_MODEL_DIR,
+        base_model_dir=args.base_model_dir,
         num_speakers=summary["num_speakers"],
         num_emotions=summary["num_emotions"],
         emotion_class_weights=summary["emotion_class_weights"],
@@ -188,6 +196,7 @@ def main():
         attention_dropout=args.attention_dropout,
         style_emotion_dropout_prob=args.style_emotion_dropout,
     ).to("cuda")
+    model.grad_checkpointing = bool(args.grad_checkpointing)
 
     param_groups = model.parameter_groups(args.base_lr, args.fresh_lr, args.weight_decay)
     base_params = sum(p.numel() for g in param_groups if g["name"].startswith("base") for p in g["params"])
@@ -196,7 +205,7 @@ def main():
 
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=True)
 
-    sample_batches = make_length_bucketed_batches(train_rows, args.batch_size, random.Random(args.seed), shuffle=False)
+    sample_batches = make_length_bucketed_batches(train_rows, args.batch_size, random.Random(args.seed), shuffle=False, max_batch_tokens=args.max_batch_tokens)
     micro_per_epoch = len(sample_batches)
     steps_per_epoch = math.ceil(micro_per_epoch / args.grad_accum)
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
@@ -211,19 +220,19 @@ def main():
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=[lr_scale] * len(param_groups))
 
     # Load text tokenizer & 12Hz decoder for epoch audio sample previews
-    text_tok = AutoTokenizer.from_pretrained(str(BASE_MODEL_DIR))
+    text_tok = AutoTokenizer.from_pretrained(str(args.base_model_dir))
     speech_tok = None
     if not args.skip_eval_audio:
         from qwen_tts import Qwen3TTSTokenizer
         speech_tok = Qwen3TTSTokenizer.from_pretrained(
-            str(BASE_MODEL_DIR / "speech_tokenizer"),
+            str(args.base_model_dir / "speech_tokenizer"),
             device_map="cuda:0",
             dtype=torch.bfloat16,
         )
         speech_tok.model.eval()
 
     meta = {
-        "base_model": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+        "base_model": args.base_model_name,
         "num_speakers": summary["num_speakers"],
         "num_emotions": summary["num_emotions"],
         "emotion_names": summary["emotion_names"],
@@ -238,6 +247,8 @@ def main():
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "grad_accum": args.grad_accum,
+        "max_batch_tokens": args.max_batch_tokens,
+        "grad_checkpointing": bool(args.grad_checkpointing),
         "non_streaming_mode": True,
         "speaker_adaln_alternating": True,
     }
@@ -259,7 +270,7 @@ def main():
     for epoch in range(1, args.epochs + 1):
         model.train()
         rng = random.Random(args.seed + epoch * 1009)
-        batches = make_length_bucketed_batches(train_rows, args.batch_size, rng, shuffle=True)
+        batches = make_length_bucketed_batches(train_rows, args.batch_size, rng, shuffle=True, max_batch_tokens=args.max_batch_tokens)
 
         optimizer.zero_grad(set_to_none=True)
         win = {k: 0.0 for k in ("loss", "talker_loss", "subtalker_loss", "aux_loss", "aux_emotion_loss", "aux_energy_loss", "aux_prompt_acc", "aux_audio_acc")}
@@ -333,7 +344,7 @@ def main():
                     break
 
         # End-of-epoch validation
-        val = run_validation(model, val_rows, flat_codes, args.batch_size, aux_weight=args.aux_weight)
+        val = run_validation(model, val_rows, flat_codes, args.batch_size, aux_weight=args.aux_weight, max_batch_tokens=args.max_batch_tokens)
         val_tts = val["talker_loss"] + val["subtalker_loss"]
         elapsed_min = (time.time() - t_start) / 60.0
         print(
@@ -358,10 +369,10 @@ def main():
 
         if args.max_steps == 0:
             # Save latest checkpoint (overwrite checkpoint-latest) and best checkpoint
-            save_checkpoint(model, out_dir / "checkpoint-latest", {**meta, "epoch": epoch, "step": global_step, "val": val})
+            save_checkpoint(model, out_dir / "checkpoint-latest", {**meta, "epoch": epoch, "step": global_step, "val": val}, args.base_model_dir)
             if val_tts < best_val_tts:
                 best_val_tts = val_tts
-                save_checkpoint(model, out_dir / "checkpoint-best", {**meta, "epoch": epoch, "step": global_step, "val": val})
+                save_checkpoint(model, out_dir / "checkpoint-best", {**meta, "epoch": epoch, "step": global_step, "val": val}, args.base_model_dir)
                 print(f"  -> New best val_tts={best_val_tts:.4f} saved to {out_dir / 'checkpoint-best'}", flush=True)
 
             # Generate & log eval audio samples every epoch

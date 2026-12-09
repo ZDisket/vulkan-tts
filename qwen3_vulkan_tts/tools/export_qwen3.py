@@ -240,7 +240,9 @@ def iter_talker_tensors(hf_dir: Path, quantize: bool):
             if name == "speaker_embed.weight" or name.startswith("emotion_conditioner."):
                 yield name, t_f32, "f32"
             elif t.ndim == 2 and name.endswith(".weight"):
-                if quantize:
+                # Mixed-B INT8: quantize only the large 28-layer Talker transformer weights;
+                # keep the 5-layer Code Predictor, embeddings, LM heads, AdaLN, and text proj in FP16.
+                if quantize and name.startswith("talker.model.layers."):
                     yield name, t_f32, "i8"
                 else:
                     yield name, t_f32, "f16"

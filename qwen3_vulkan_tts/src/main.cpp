@@ -471,6 +471,10 @@ public:
         : tokenizer_(tokenizer),
           weights_(options.assets / (options.weights == "fp16" ? "qwen3-f16" : "qwen3-int8")),
           native_cpu_(should_use_native_cpu(options.device)) {
+        const std::string_view model_label =
+            weights_.at("talker.model.codec_embedding.weight").shape.at(1) >= 2048u
+                ? "Qwen3-TTS-12Hz-1.7B"
+                : "Qwen3-TTS-12Hz-0.6B";
         if (native_cpu_) {
             cpu_talker_ = std::make_unique<moss::CpuQwen3Talker>(weights_, tokenizer.speakers());
             if (!options.codes_only) {
@@ -478,7 +482,7 @@ public:
             }
             if (!options.serve_jsonl) {
                 std::cout << "CPU device: " << device_name()
-                          << " | model: Qwen3-TTS-12Hz-0.6B"
+                          << " | model: " << model_label
                           << (is_conditioned() ? " (conditioned)" : "")
                           << " | weights: " << options.weights
                           << " | vocoder: " << vocoder_name() << '\n';
@@ -491,7 +495,7 @@ public:
             }
             if (!options.serve_jsonl) {
                 std::cout << "Vulkan device: " << gpu_->device_name()
-                          << " | model: Qwen3-TTS-12Hz-0.6B"
+                          << " | model: " << model_label
                           << (is_conditioned() ? " (conditioned)" : "")
                           << " | weights: " << options.weights
                           << " | vocoder: " << vocoder_name()

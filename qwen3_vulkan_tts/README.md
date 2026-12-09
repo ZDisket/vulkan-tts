@@ -1,9 +1,10 @@
 # Qwen3-TTS Vulkan & Native CPU Runtime
 
-Standalone C++20 runtime for conditioned **Qwen3-TTS-12Hz-0.6B** (Talker + 16-codebook Code Predictor + **48 kHz iSTFTNet3** / 24 kHz BigVGAN 12Hz decoder), supporting both **Vulkan 1.3 GPU compute** and a **native SIMD CPU backend** (AVX-512 / AVX2+FMA+F16C / scalar, no Vulkan driver required in `--device cpu` mode).
+Standalone C++20 runtime for conditioned **Chollima 2 (Qwen3-TTS-12Hz-1.7B)** and **Chollima (Qwen3-TTS-12Hz-0.6B)** (auto-detecting `1024`/`2048` Talker hidden width and `small_to_mtp_projection` + 16-codebook Code Predictor + **48 kHz iSTFTNet3** / 24 kHz BigVGAN 12Hz decoder), supporting both **Vulkan 1.3 GPU compute** and a **native SIMD CPU backend** (AVX-512 / AVX2+FMA+F16C / scalar, no Vulkan driver required in `--device cpu` mode).
 
-Pretrained Vulkan/CPU weights for the 44-speaker, 11-emotion PNY checkpoint are available on Hugging Face:
-- [`ZDisket/Chollima`](https://huggingface.co/ZDisket/Chollima)
+Pretrained Vulkan/CPU weights for the 44-speaker, 11-emotion PNY checkpoints are available on Hugging Face:
+- **Chollima 2 (1.7B, Full FP16 + Mixed-B):** [`ZDisket/Chollima-2`](https://huggingface.co/ZDisket/Chollima-2)
+- **Chollima (0.6B, Legacy):** [`ZDisket/Chollima`](https://huggingface.co/ZDisket/Chollima)
 
 ## Build
 

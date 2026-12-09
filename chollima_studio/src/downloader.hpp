@@ -17,12 +17,14 @@ struct ModelFileSpec {
 };
 
 struct ModelProfile {
-    std::string id;          // "chollima-fp16", "moss-int8", "moss-fp16"
-    std::string family;      // "chollima" | "moss"
-    std::string name;        // "Chollima" | "MOSS-TTS-PNY"
-    std::string precision;   // "fp16" | "int8"
-    std::string hf_repo;     // "ZDisket/Chollima" | "ZDisket/moss-tts-pny-vulkan"
-    std::string subdir;      // "chollima" | "moss"
+    std::string id;              // "chollima2-fp16", "chollima2-int8", "chollima-fp16", "moss-int8", "moss-fp16"
+    std::string family;          // "chollima" | "moss"
+    std::string name;            // "Chollima 2" | "Chollima (0.6B)" | "MOSS-TTS-PNY"
+    std::string precision;       // "fp16" | "int8"
+    std::string precision_label; // "Full FP16" | "Mixed-B" | "FP16" | "INT8"
+    bool legacy = false;
+    std::string hf_repo;         // "ZDisket/Chollima-2" | "ZDisket/Chollima" | "ZDisket/moss-tts-pny-vulkan"
+    std::string subdir;          // "chollima2" | "chollima" | "moss"
     double gpu_rtf = 0.0;
     double cpu_rtf = 0.0;
     double vram_gib = 0.0;
@@ -49,7 +51,9 @@ struct DownloadProgress {
 
 class ModelDownloader {
 public:
-    ModelDownloader(std::filesystem::path chollima_dir, std::filesystem::path moss_dir);
+    ModelDownloader(std::filesystem::path chollima2_dir,
+                    std::filesystem::path chollima_dir,
+                    std::filesystem::path moss_dir);
     ~ModelDownloader();
 
     static const std::vector<ModelProfile>& profiles();
@@ -73,6 +77,7 @@ private:
                       std::uint64_t completed_before,
                       std::string& err_out);
 
+    std::filesystem::path chollima2_dir_;
     std::filesystem::path chollima_dir_;
     std::filesystem::path moss_dir_;
     mutable std::mutex mu_;

@@ -231,4 +231,30 @@ TTS_PLUGIN_EXPORT void tts_free_result(TtsSynthResult* res) {
     }
 }
 
+TTS_PLUGIN_EXPORT int tts_probe_hardware(TtsHardwareInfo* out) {
+    if (!out) return 0;
+    std::memset(out, 0, sizeof(*out));
+    try {
+        const auto devs = moss::Gpu::devices();
+        const moss::DeviceInfo* best = nullptr;
+        for (const auto& d : devs) {
+            if (!d.hardware_gpu) continue;
+            if (!best ||
+                (d.discrete_gpu && !best->discrete_gpu) ||
+                (d.discrete_gpu == best->discrete_gpu && d.vram_bytes > best->vram_bytes)) {
+                best = &d;
+            }
+        }
+        if (best) {
+            out->has_gpu = 1;
+            out->discrete_gpu = best->discrete_gpu ? 1 : 0;
+            out->vram_bytes = best->vram_bytes;
+            copy_str(out->gpu_name, sizeof(out->gpu_name), best->name);
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 }  // extern "C"

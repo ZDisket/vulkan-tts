@@ -240,6 +240,7 @@ private:
 
 int run_app(const std::vector<std::string>& args) {
     const fs::path exe_dir = get_exe_dir(args.empty() ? nullptr : args[0].c_str());
+    fs::path chollima2_dir = exe_dir / "assets" / "chollima2";
     fs::path chollima_dir = exe_dir / "assets" / "chollima";
     fs::path moss_dir = exe_dir / "assets" / "moss";
     fs::path chollima_shaders = exe_dir / "shaders" / "chollima";
@@ -248,14 +249,16 @@ int run_app(const std::vector<std::string>& args) {
     std::uint16_t preferred_port = 0;
     bool headless = false;
 
-    // Backward compatibility if someone placed Chollima files directly in assets/
+    // Backward compatibility if someone placed Chollima 0.6B files directly in assets/
     std::error_code ec;
     if (!fs::exists(chollima_dir / "qwen3-f16.bin", ec) && fs::exists(exe_dir / "assets" / "qwen3-f16.bin", ec)) {
         chollima_dir = exe_dir / "assets";
     }
 
     for (std::size_t i = 1; i < args.size(); ++i) {
-        if ((args[i] == "--chollima-assets" || args[i] == "--assets") && i + 1 < args.size()) {
+        if ((args[i] == "--chollima2-assets") && i + 1 < args.size()) {
+            chollima2_dir = fs::path(args[++i]);
+        } else if ((args[i] == "--chollima-assets" || args[i] == "--assets") && i + 1 < args.size()) {
             chollima_dir = fs::path(args[++i]);
         } else if (args[i] == "--moss-assets" && i + 1 < args.size()) {
             moss_dir = fs::path(args[++i]);
@@ -281,20 +284,30 @@ int run_app(const std::vector<std::string>& args) {
 #endif
     studio_log("startup");
 
-    studio::ModelDownloader downloader(chollima_dir, moss_dir);
+    studio::ModelDownloader downloader(chollima2_dir, chollima_dir, moss_dir);
     studio::StudioEngine engine(exe_dir, chollima_shaders, moss_shaders);
     HistoryStore history(outputs_dir);
 
+    const studio::HardwareInfo hw = engine.probe_hardware();
+    studio_log(std::string("hw_probe:has_gpu=") + (hw.has_gpu ? "1" : "0") +
+               " vram_gib=" + std::to_string(hw.vram_gib) +
+               " rec=" + hw.recommended_model_id);
+
     std::mutex sel_mu;
-    std::string active_model_id = "chollima-fp16";
+    std::string active_model_id = hw.recommended_model_id;
     std::string active_device_mode = "auto";
 
-    // Auto-load whichever model is already present locally (preferring Chollima FP16 first)
-    for (const auto& prof : studio::ModelDownloader::profiles()) {
-        if (downloader.is_ready(prof.id)) {
-            active_model_id = prof.id;
-            engine.load_async(prof.id, downloader.dir_for(prof.id), active_device_mode);
-            break;
+    // Auto-load whichever model is already present locally (preferring hardware-recommended Chollima 2 first)
+    if (downloader.is_ready(hw.recommended_model_id)) {
+        active_model_id = hw.recommended_model_id;
+        engine.load_async(active_model_id, downloader.dir_for(active_model_id), active_device_mode);
+    } else {
+        for (const auto& prof : studio::ModelDownloader::profiles()) {
+            if (downloader.is_ready(prof.id)) {
+                active_model_id = prof.id;
+                engine.load_async(prof.id, downloader.dir_for(prof.id), active_device_mode);
+                break;
+            }
         }
     }
 
@@ -333,6 +346,17 @@ int run_app(const std::vector<std::string>& args) {
             out["platform"] = "linux";
 #endif
 
+            Json jhw = Json::object();
+            jhw["probed"] = hw.probed;
+            jhw["has_gpu"] = hw.has_gpu;
+            jhw["discrete_gpu"] = hw.discrete_gpu;
+            jhw["vram_bytes"] = hw.vram_bytes;
+            jhw["vram_gib"] = hw.vram_gib;
+            jhw["gpu_name"] = hw.gpu_name;
+            jhw["recommended_model_id"] = hw.recommended_model_id;
+            jhw["recommendation_reason"] = hw.recommendation_reason;
+            out["hardware"] = std::move(jhw);
+
             Json models = Json::array();
             bool any_ready = false;
             for (const auto& p : studio::ModelDownloader::profiles()) {
@@ -343,6 +367,9 @@ int run_app(const std::vector<std::string>& args) {
                 jm["family"] = p.family;
                 jm["name"] = p.name;
                 jm["precision"] = p.precision;
+                jm["precision_label"] = p.precision_label;
+                jm["legacy"] = p.legacy;
+                jm["recommended"] = (p.id == hw.recommended_model_id);
                 jm["hf_repo"] = p.hf_repo;
                 jm["ready"] = rdy;
                 jm["missing_bytes"] = downloader.missing_bytes(p.id);
@@ -409,7 +436,7 @@ int run_app(const std::vector<std::string>& args) {
         // POST /api/model/select  { model_id, device? }
         if (req.method == "POST" && req.path == "/api/model/select") {
             auto body = Json::parse(req.body);
-            std::string mid = body.get("model_id") ? body.get("model_id")->as_string("chollima-fp16") : "chollima-fp16";
+            std::string mid = body.get("model_id") ? body.get("model_id")->as_string(hw.recommended_model_id) : hw.recommended_model_id;
             if (!studio::ModelDownloader::find_profile(mid)) {
                 resp.status = 400;
                 resp.body = "{\"ok\":false,\"error\":\"Unknown model profile\"}";

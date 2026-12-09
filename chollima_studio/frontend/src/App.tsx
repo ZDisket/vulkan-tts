@@ -360,7 +360,7 @@ function AudioPlayerCard({
 }
 
 // ============================================================================
-// Model Picker & Downloader Screen (Chollima FP16 vs MOSS-TTS-PNY INT8/FP16)
+// Model Picker & Downloader Screen (Chollima 2 + VRAM Recommendation + Legacy)
 // ============================================================================
 function ModelManagerView({
   status,
@@ -379,15 +379,21 @@ function ModelManagerView({
     status.active_model_id === 'moss-fp16' ? 'fp16' : 'int8',
   );
 
-  const chollima = status.models.find((m) => m.id === 'chollima-fp16');
+  const chollima2Fp16 = status.models.find((m) => m.id === 'chollima2-fp16');
+  const chollima2Int8 = status.models.find((m) => m.id === 'chollima2-int8');
+  const chollimaLegacy = status.models.find((m) => m.id === 'chollima-fp16');
   const mossInt8 = status.models.find((m) => m.id === 'moss-int8');
   const mossFp16 = status.models.find((m) => m.id === 'moss-fp16');
   const mossActive = mossPrec === 'fp16' ? mossFp16 : mossInt8;
 
+  const hw = status.hardware;
   const dl = status.download;
+
+  const recommendedModel = status.models.find((m) => m.recommended);
 
   const renderCard = (
     model: ModelInfo | undefined,
+    title: string,
     tagline: string,
     badge: string,
     accentClass: string,
@@ -397,6 +403,7 @@ function ModelManagerView({
     const isDownloadingThis = dl.active && dl.model_id === model.id;
     const isLoaded = status.worker.ready && status.worker.model_id === model.id;
     const isStarting = status.worker.starting && status.worker.model_id === model.id;
+    const isRecommended = model.recommended;
     const pct =
       isDownloadingThis && dl.total_expected > 0
         ? Math.min(100, (dl.total_bytes / dl.total_expected) * 100)
@@ -409,31 +416,53 @@ function ModelManagerView({
             ? dark
               ? 'bg-slate-900 border-teal-500/60 ring-2 ring-teal-500/20'
               : 'bg-white border-teal-500/60 ring-2 ring-teal-500/20 shadow-md'
-            : dark
-              ? 'bg-slate-900/90 border-slate-800'
-              : 'bg-white border-slate-200 shadow-sm'
+            : isRecommended
+              ? dark
+                ? 'bg-slate-900 border-indigo-500/50 ring-1 ring-indigo-500/25'
+                : 'bg-white border-indigo-400/70 ring-1 ring-indigo-500/20 shadow-md'
+              : model.legacy
+                ? dark
+                  ? 'bg-slate-900/60 border-slate-800/80'
+                  : 'bg-white/80 border-slate-200/80 shadow-xs'
+                : dark
+                  ? 'bg-slate-900/90 border-slate-800'
+                  : 'bg-white border-slate-200 shadow-sm'
         }`}
       >
         <div>
           {/* Top badge & precision selector */}
-          <div className="flex items-center justify-between gap-2 mb-3">
-            <span
-              className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg ${accentClass}`}
-            >
-              {badge}
-            </span>
+          <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span
+                className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg ${accentClass}`}
+              >
+                {badge}
+              </span>
+              {isRecommended && (
+                <span
+                  className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 ${
+                    dark
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  RECOMMENDED
+                </span>
+              )}
+            </div>
             {precToggle || (
               <span
                 className={`font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg ${
                   dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600'
                 }`}
               >
-                FP16 ONLY
+                {model.precision_label.toUpperCase()}
               </span>
             )}
           </div>
 
-          <h2 className="text-xl font-extrabold tracking-tight mb-1">{model.name}</h2>
+          <h2 className="text-xl font-extrabold tracking-tight mb-1">{title}</h2>
           <p className={`text-xs mb-4 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
             {tagline}
           </p>
@@ -530,7 +559,7 @@ function ModelManagerView({
           ) : isLoaded ? (
             <div className="w-full py-3 rounded-2xl bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30 font-bold text-sm flex items-center justify-center gap-2">
               <CheckCircle2 className="w-4 h-4" />
-              Active & Loaded ({model.precision.toUpperCase()})
+              Active & Loaded ({model.precision_label})
             </div>
           ) : isStarting ? (
             <div className="w-full py-3 rounded-2xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-bold text-sm flex items-center justify-center gap-2">
@@ -544,16 +573,22 @@ function ModelManagerView({
               className="w-full py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-sm shadow-sm flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
             >
               <Zap className="w-4 h-4" />
-              Switch to {model.name} ({model.precision.toUpperCase()})
+              Switch to {model.name} ({model.precision_label})
             </button>
           ) : (
             <button
               onClick={() => onDownloadModel(model.id)}
               disabled={dl.active}
-              className="w-full py-3 rounded-2xl bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 disabled:opacity-45 text-white font-bold text-sm shadow-md shadow-indigo-600/15 flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
+              className={`w-full py-3 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99] disabled:opacity-45 ${
+                model.legacy
+                  ? dark
+                    ? 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200'
+                  : 'bg-gradient-to-r from-indigo-600 to-teal-600 hover:from-indigo-500 hover:to-teal-500 text-white shadow-md shadow-indigo-600/15'
+              }`}
             >
               <Download className="w-4 h-4" />
-              Download {model.name} {model.precision.toUpperCase()} ({fmtBytes(model.missing_bytes || model.total_bytes)})
+              Download {model.name} {model.precision_label} ({fmtBytes(model.missing_bytes || model.total_bytes)})
             </button>
           )}
         </div>
@@ -562,7 +597,7 @@ function ModelManagerView({
   };
 
   return (
-    <main className="flex-1 max-w-5xl w-full mx-auto px-5 py-8 space-y-5">
+    <main className="flex-1 max-w-5xl w-full mx-auto px-5 py-8 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-extrabold tracking-tight">Choose Your Voice Model</h1>
@@ -573,6 +608,48 @@ function ModelManagerView({
         <span className="font-mono text-xs text-slate-400">All models decode at 48 kHz (iSTFTNet3)</span>
       </div>
 
+      {/* Auto-Detected GPU / VRAM Recommendation Banner */}
+      {hw && (
+        <div
+          className={`rounded-2xl border px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 ${
+            dark
+              ? 'bg-indigo-950/35 border-indigo-500/30 text-slate-200'
+              : 'bg-indigo-50/70 border-indigo-200 text-slate-800'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className={`p-2 rounded-xl shrink-0 ${
+                dark ? 'bg-indigo-500/20 text-indigo-300' : 'bg-indigo-100 text-indigo-700'
+              }`}
+            >
+              <Cpu className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-extrabold tracking-tight">
+                  {hw.has_gpu
+                    ? `Detected GPU: ${hw.gpu_name || 'Vulkan GPU'} (${hw.vram_gib.toFixed(1)} GiB VRAM)`
+                    : 'No dedicated Vulkan GPU detected · Native SIMD CPU mode'}
+                </span>
+                {recommendedModel && (
+                  <span
+                    className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                      dark ? 'bg-teal-500/20 text-teal-300' : 'bg-teal-100 text-teal-800'
+                    }`}
+                  >
+                    Recommended: {recommendedModel.name} · {recommendedModel.precision_label}
+                  </span>
+                )}
+              </div>
+              <p className={`text-xs mt-1 ${dark ? 'text-slate-400' : 'text-slate-600'}`}>
+                {hw.recommendation_reason}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {dl.error && !dl.active && (
         <div className="flex items-center gap-2 text-xs text-rose-600 bg-rose-50 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-3">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -580,42 +657,100 @@ function ModelManagerView({
         </div>
       )}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {renderCard(
-          chollima,
-          'Qwen3-TTS 0.6B · 44 voices · 11 emotions + continuous energy · ultra-fast & fits on any GPU.',
-          'RECOMMENDED · LEAN',
-          dark ? 'bg-teal-500/15 text-teal-300' : 'bg-teal-50 text-teal-700',
-        )}
+      {/* Primary Section: Chollima 2 (1.7B) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-extrabold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+              Chollima 2 (1.7B)
+            </h2>
+            <span
+              className={`font-mono text-[11px] px-2 py-0.5 rounded-md font-bold ${
+                dark ? 'bg-teal-500/15 text-teal-300' : 'bg-teal-50 text-teal-700'
+              }`}
+            >
+              LATEST
+            </span>
+          </div>
+          <span className="text-xs text-slate-400">44 voices · 11 emotions + continuous energy</span>
+        </div>
 
-        {renderCard(
-          mossActive,
-          'Larger global+local transformer · 44 voices · 12 emotions (incl. Calm) + continuous energy.',
-          'LARGE · HIGH CAPACITY',
-          dark ? 'bg-indigo-500/15 text-indigo-300' : 'bg-indigo-50 text-indigo-700',
-          <div
-            className={`flex rounded-lg border p-0.5 ${
-              dark ? 'border-slate-700 bg-slate-950' : 'border-slate-200 bg-slate-100'
-            }`}
-          >
-            {(['int8', 'fp16'] as const).map((p) => (
-              <button
-                key={p}
-                onClick={() => setMossPrec(p)}
-                className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-colors ${
-                  mossPrec === p
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : dark
-                      ? 'text-slate-400 hover:text-slate-200'
-                      : 'text-slate-500 hover:text-slate-900'
-                }`}
-              >
-                {p.toUpperCase()}
-              </button>
-            ))}
-          </div>,
-        )}
-      </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {renderCard(
+            chollima2Fp16,
+            'Chollima 2 · Full FP16',
+            'Unquantized 1.7B Talker + FP16 Code Predictor. Maximum fidelity and dynamic range for 8 GiB+ GPUs.',
+            '1.7B · FULL FP16',
+            dark ? 'bg-indigo-500/15 text-indigo-300' : 'bg-indigo-50 text-indigo-700',
+          )}
+
+          {renderCard(
+            chollima2Int8,
+            'Chollima 2 · Mixed-B',
+            'INT8 28-layer Talker + full FP16 Code Predictor, embeddings & conditioning. Near-lossless quality in 2.15 GiB VRAM.',
+            '1.7B · MIXED-B QUANT',
+            dark ? 'bg-teal-500/15 text-teal-300' : 'bg-teal-50 text-teal-700',
+          )}
+        </div>
+      </section>
+
+      {/* Legacy Models Section */}
+      <section className="space-y-3 pt-2">
+        <div className="flex items-center justify-between border-t pt-5 border-slate-200/80 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-500">
+              Legacy Models
+            </h2>
+            <span
+              className={`font-mono text-[11px] px-2 py-0.5 rounded-md font-bold ${
+                dark ? 'bg-slate-800 text-slate-400' : 'bg-slate-100 text-slate-500'
+              }`}
+            >
+              PREVIOUS GEN
+            </span>
+          </div>
+          <span className="text-xs text-slate-400">Still downloadable &amp; fully supported</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {renderCard(
+            chollimaLegacy,
+            'Chollima (0.6B)',
+            'First-gen Qwen3-TTS 0.6B · 44 voices · 11 emotions · ultra-lean 1.56 GiB VRAM footprint.',
+            'LEGACY · 0.6B',
+            dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600',
+          )}
+
+          {renderCard(
+            mossActive,
+            'MOSS-TTS-PNY',
+            'Legacy global+local transformer · 44 voices · 12 emotions (incl. Calm) + continuous energy.',
+            'LEGACY · MOSS',
+            dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600',
+            <div
+              className={`flex rounded-lg border p-0.5 ${
+                dark ? 'border-slate-700 bg-slate-950' : 'border-slate-200 bg-slate-100'
+              }`}
+            >
+              {(['int8', 'fp16'] as const).map((p) => (
+                <button
+                  key={p}
+                  onClick={() => setMossPrec(p)}
+                  className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold cursor-pointer transition-colors ${
+                    mossPrec === p
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : dark
+                        ? 'text-slate-400 hover:text-slate-200'
+                        : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {p.toUpperCase()}
+                </button>
+              ))}
+            </div>,
+          )}
+        </div>
+      </section>
     </main>
   );
 }
@@ -968,11 +1103,20 @@ export default function App() {
                 }`}
                 title="Active model profile"
               >
-                {status.models.map((m) => (
-                  <option key={m.id} value={m.id} className="text-slate-900">
-                    {m.name} · {m.precision.toUpperCase()} {m.ready ? '✓' : `(${fmtBytes(m.total_bytes)})`}
-                  </option>
-                ))}
+                <optgroup label="Chollima 2 (1.7B)">
+                  {status.models.filter((m) => !m.legacy).map((m) => (
+                    <option key={m.id} value={m.id} className="text-slate-900">
+                      {m.name} · {m.precision_label}{m.recommended ? ' ★' : ''} {m.ready ? '✓' : `(${fmtBytes(m.total_bytes)})`}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Legacy Models">
+                  {status.models.filter((m) => m.legacy).map((m) => (
+                    <option key={m.id} value={m.id} className="text-slate-900">
+                      {m.name} · {m.precision_label} [Legacy] {m.ready ? '✓' : `(${fmtBytes(m.total_bytes)})`}
+                    </option>
+                  ))}
+                </optgroup>
               </select>
             )}
           </div>

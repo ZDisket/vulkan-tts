@@ -47,16 +47,64 @@ std::string wide_to_utf8(const std::wstring& w) {
 }  // namespace
 
 const std::vector<ModelProfile>& ModelDownloader::profiles() {
-    // Exact repo benchmarks & Hugging Face manifests (Chollima FP16 only; MOSS-TTS-PNY INT8 or FP16)
+    // Exact repo benchmarks & Hugging Face manifests:
+    // Primary: Chollima 2 (1.7B, Full FP16 & Mixed-B)
+    // Legacy:  Chollima (0.6B FP16) & MOSS-TTS-PNY (INT8 / FP16)
     static const std::vector<ModelProfile> kProfiles = {
+        ModelProfile{
+            "chollima2-fp16",
+            "chollima",
+            "Chollima 2",
+            "fp16",
+            "Full FP16",
+            false,
+            "ZDisket/Chollima-2",
+            "chollima2",
+            8.62, 1.12, 3.45, 1.06, 4.11,
+            {
+                {"conditioning_config.json", 1145ull},
+                {"speaker_id_map_44.csv", 2115ull},
+                {"tokenizer.bin", 1874511ull},
+                {"qwen3-f16.tsv", 38183ull},
+                {"decoder.tsv", 17319ull},
+                {"vocoder.tsv", 22708ull},
+                {"vocoder.bin", 126436416ull},
+                {"decoder.bin", 429898500ull},
+                {"qwen3-f16.bin", 4306778624ull},
+            },
+        },
+        ModelProfile{
+            "chollima2-int8",
+            "chollima",
+            "Chollima 2",
+            "int8",
+            "Mixed-B",
+            false,
+            "ZDisket/Chollima-2",
+            "chollima2",
+            10.16, 1.41, 2.15, 1.06, 2.79,
+            {
+                {"conditioning_config.json", 1145ull},
+                {"speaker_id_map_44.csv", 2115ull},
+                {"tokenizer.bin", 1874511ull},
+                {"qwen3-int8.tsv", 39710ull},
+                {"decoder.tsv", 17319ull},
+                {"vocoder.tsv", 22708ull},
+                {"vocoder.bin", 126436416ull},
+                {"decoder.bin", 429898500ull},
+                {"qwen3-int8.bin", 2899786240ull},
+            },
+        },
         ModelProfile{
             "chollima-fp16",
             "chollima",
-            "Chollima",
+            "Chollima (0.6B)",
             "fp16",
+            "FP16",
+            true,
             "ZDisket/Chollima",
             "chollima",
-            11.93, 1.67, 1.52, 0.66, 2.04,
+            11.95, 1.71, 1.56, 0.66, 2.01,
             {
                 {"conditioning_config.json", 1086ull},
                 {"speaker_id_map_44.csv", 2115ull},
@@ -74,9 +122,11 @@ const std::vector<ModelProfile>& ModelDownloader::profiles() {
             "moss",
             "MOSS-TTS-PNY",
             "int8",
+            "INT8",
+            true,
             "ZDisket/moss-tts-pny-vulkan",
             "moss",
-            4.59, 0.56, 4.05, 0.66, 4.70,
+            4.58, 0.56, 4.05, 0.66, 4.70,
             {
                 {"tokenizer.bin", 1875528ull},
                 {"codec.tsv", 46296ull},
@@ -92,9 +142,11 @@ const std::vector<ModelProfile>& ModelDownloader::profiles() {
             "moss",
             "MOSS-TTS-PNY",
             "fp16",
+            "FP16",
+            true,
             "ZDisket/moss-tts-pny-vulkan",
             "moss",
-            2.94, 0.36, 6.28, 0.94, 7.32,
+            2.94, 0.35, 6.28, 0.94, 7.32,
             {
                 {"tokenizer.bin", 1875528ull},
                 {"codec.tsv", 46296ull},
@@ -122,8 +174,10 @@ std::uint64_t ModelDownloader::total_profile_bytes(const ModelProfile& p) {
     return total;
 }
 
-ModelDownloader::ModelDownloader(fs::path chollima_dir, fs::path moss_dir)
-    : chollima_dir_(std::move(chollima_dir)), moss_dir_(std::move(moss_dir)) {}
+ModelDownloader::ModelDownloader(fs::path chollima2_dir, fs::path chollima_dir, fs::path moss_dir)
+    : chollima2_dir_(std::move(chollima2_dir)),
+      chollima_dir_(std::move(chollima_dir)),
+      moss_dir_(std::move(moss_dir)) {}
 
 ModelDownloader::~ModelDownloader() {
     cancel();
@@ -132,7 +186,10 @@ ModelDownloader::~ModelDownloader() {
 
 fs::path ModelDownloader::dir_for(const std::string& model_id) const {
     const auto* p = find_profile(model_id);
-    if (p && p->family == "moss") return moss_dir_;
+    if (p) {
+        if (p->subdir == "chollima2") return chollima2_dir_;
+        if (p->subdir == "moss") return moss_dir_;
+    }
     return chollima_dir_;
 }
 
@@ -287,7 +344,7 @@ bool ModelDownloader::download_one(const std::string& initial_url,
 
 #ifdef _WIN32
     HINTERNET hSession = WinHttpOpen(
-        L"ChollimaStudio/1.1",
+        L"ChollimaStudio/2.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,

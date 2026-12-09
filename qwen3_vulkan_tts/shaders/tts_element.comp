@@ -22,6 +22,8 @@ void main() {
         uint j = i % p.width;
         float adapt = fp16(fp16(b[i] * coefficient[j]) + coefficient[p.width + j]);
         a[i] = fp16(a[i] + adapt);
+    } else if (p.mode == 4u) {
+        a[i] = fp16(a[i] + fp16(b[i % p.width]));
     } else {
         a[i] = fp16(a[i]);
     }

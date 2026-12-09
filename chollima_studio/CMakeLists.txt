@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ChollimaStudio VERSION 1.1.1 LANGUAGES CXX)
+project(ChollimaStudio VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(BUILD_TESTING OFF CACHE BOOL "Disable unit tests when building Studio" FORCE)

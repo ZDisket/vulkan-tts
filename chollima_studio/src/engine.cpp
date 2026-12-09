@@ -134,8 +134,54 @@ StudioEngine::LoadedPlugin StudioEngine::open_plugin(const std::string& family) 
     pl.get_emotions = reinterpret_cast<PfnTtsGetEmotions>(sym("tts_get_emotions"));
     pl.synthesize = reinterpret_cast<PfnTtsSynthesize>(sym("tts_synthesize"));
     pl.free_result = reinterpret_cast<PfnTtsFreeResult>(sym("tts_free_result"));
+#ifdef _WIN32
+    pl.probe_hardware = reinterpret_cast<PfnTtsProbeHardware>(GetProcAddress(mod, "tts_probe_hardware"));
+#else
+    pl.probe_hardware = reinterpret_cast<PfnTtsProbeHardware>(dlsym(mod, "tts_probe_hardware"));
+#endif
     plugin_cache_[family] = pl;
     return pl;
+}
+
+HardwareInfo StudioEngine::probe_hardware() {
+    HardwareInfo info;
+    try {
+        std::lock_guard<std::mutex> lock(synth_mu_);
+        auto pl = open_plugin("chollima");
+        if (pl.probe_hardware) {
+            TtsHardwareInfo raw{};
+            if (pl.probe_hardware(&raw)) {
+                info.probed = true;
+                info.has_gpu = raw.has_gpu != 0;
+                info.discrete_gpu = raw.discrete_gpu != 0;
+                info.vram_bytes = raw.vram_bytes;
+                info.vram_gib = static_cast<double>(raw.vram_bytes) / (1024.0 * 1024.0 * 1024.0);
+                info.gpu_name = raw.gpu_name;
+            }
+        }
+    } catch (...) {}
+
+    // Full FP16 peaks at 3.45 GiB VRAM; recommend Full FP16 when GPU has >= 7.5 GiB (8 GB+ class)
+    // so there is plenty of headroom for OS/desktop/apps. Otherwise recommend Mixed-B (2.15 GiB VRAM,
+    // faster on GPU & CPU, and near-lossless FP16 acoustic quality).
+    if (info.has_gpu && info.vram_gib >= 7.5) {
+        info.recommended_model_id = "chollima2-fp16";
+        info.recommendation_reason =
+            "Plenty of VRAM detected — Full FP16 (3.45 GiB peak) fits with generous headroom. Mixed-B is also available for faster speed.";
+    } else if (info.has_gpu && info.vram_gib >= 3.0) {
+        info.recommended_model_id = "chollima2-int8";
+        info.recommendation_reason =
+            "Best fit for your GPU VRAM — Mixed-B uses only 2.15 GiB peak VRAM with FP16 Code Predictor quality and faster speed.";
+    } else if (info.has_gpu) {
+        info.recommended_model_id = "chollima2-int8";
+        info.recommendation_reason =
+            "Limited VRAM detected — Mixed-B (2.15 GiB VRAM / 2.79 GiB CPU RAM) is the comfiest Chollima 2 choice.";
+    } else {
+        info.recommended_model_id = "chollima2-int8";
+        info.recommendation_reason =
+            "No dedicated Vulkan GPU detected — Mixed-B runs faster than real-time on Native CPU (1.41x RT, 2.79 GiB RAM).";
+    }
+    return info;
 }
 
 void StudioEngine::load_async(const std::string& model_id,

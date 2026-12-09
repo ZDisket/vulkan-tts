@@ -1442,8 +1442,18 @@ std::vector<DeviceInfo> Gpu::devices() {
     for (const auto physical : physical_devices(context.instance)) {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(physical, &properties);
+        VkPhysicalDeviceMemoryProperties mem{};
+        vkGetPhysicalDeviceMemoryProperties(physical, &mem);
+        std::uint64_t vram_bytes = 0;
+        for (std::uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
+            if (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                vram_bytes = std::max<std::uint64_t>(vram_bytes, mem.memoryHeaps[i].size);
+            }
+        }
         result.push_back({properties.deviceName, properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU,
-                          hardware_gpu(properties.deviceType)});
+                          hardware_gpu(properties.deviceType),
+                          properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                          vram_bytes});
     }
     return result;
 }

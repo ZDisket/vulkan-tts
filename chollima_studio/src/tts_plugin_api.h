@@ -15,6 +15,13 @@ extern "C" {
 
 typedef struct TtsEngineHandle TtsEngineHandle;
 
+typedef struct TtsHardwareInfo {
+    int has_gpu;
+    int discrete_gpu;
+    uint64_t vram_bytes;
+    char gpu_name[256];
+} TtsHardwareInfo;
+
 typedef struct TtsEngineInfo {
     char device[256];
     char weights[32];
@@ -78,6 +85,7 @@ typedef int (*PfnTtsSynthesize)(
     char* err_buf,
     size_t err_cap);
 typedef void (*PfnTtsFreeResult)(TtsSynthResult* res);
+typedef int (*PfnTtsProbeHardware)(TtsHardwareInfo* out);
 
 #ifdef __cplusplus
 }

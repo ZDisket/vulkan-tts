@@ -3,11 +3,25 @@ export interface Speaker {
   name: string;
 }
 
+export interface HardwareInfo {
+  probed: boolean;
+  has_gpu: boolean;
+  discrete_gpu: boolean;
+  vram_bytes: number;
+  vram_gib: number;
+  gpu_name: string;
+  recommended_model_id: string;
+  recommendation_reason: string;
+}
+
 export interface ModelInfo {
-  id: 'chollima-fp16' | 'moss-int8' | 'moss-fp16';
+  id: 'chollima2-fp16' | 'chollima2-int8' | 'chollima-fp16' | 'moss-int8' | 'moss-fp16';
   family: 'chollima' | 'moss';
   name: string;
   precision: 'fp16' | 'int8';
+  precision_label: string;
+  legacy: boolean;
+  recommended: boolean;
   hf_repo: string;
   ready: boolean;
   missing_bytes: number;
@@ -56,6 +70,7 @@ export interface StatusResponse {
   active_ready: boolean;
   any_ready: boolean;
   outputs_dir: string;
+  hardware?: HardwareInfo;
   models: ModelInfo[];
   download: DownloadState;
   worker: WorkerState;

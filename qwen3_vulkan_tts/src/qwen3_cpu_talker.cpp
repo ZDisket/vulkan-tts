@@ -29,9 +29,9 @@ namespace {
 using Vec = std::vector<float>;
 using Weights = const Tensor*;
 
-constexpr std::uint32_t hidden_size = 1024;
+constexpr std::uint32_t cp_hidden_size = 1024;
 constexpr std::uint32_t text_hidden_size = 2048;
-constexpr std::uint32_t intermediate_size = 3072;
+constexpr std::uint32_t cp_intermediate_size = 3072;
 constexpr std::uint32_t talker_layers = 28;
 constexpr std::uint32_t cp_layers = 5;
 constexpr std::uint32_t query_heads = 16;
@@ -381,6 +381,12 @@ struct CpuQwen3Talker::Impl {
     std::array<Weights, cp_steps> cp_lm_heads;
     Weights talker_codec_head;
 
+    std::uint32_t talker_hidden = cp_hidden_size;
+    std::uint32_t talker_inter = cp_intermediate_size;
+    bool has_cp_proj = false;
+    Weights cp_proj_w = nullptr;
+    Vec cp_proj_b;
+
     bool conditioned = false;
     Weights speaker_embed_table = nullptr;
     std::optional<CpuEmotionConditioner> emotion_cond;
@@ -417,38 +423,43 @@ struct CpuQwen3Talker::Impl {
         Vec logits;
 
         // Code Predictor buffers (sized for batch=2 prefill!)
-        Vec cp_x;      // [2 * hidden_size]
-        Vec cp_normed; // [2 * hidden_size]
+        Vec cp_in_raw; // [2 * talker_hidden] (only used when has_cp_proj)
+        Vec cp_x;      // [2 * cp_hidden_size]
+        Vec cp_normed; // [2 * cp_hidden_size]
         Vec cp_q;      // [2 * query_size]
         Vec cp_k;      // [2 * kv_size]
         Vec cp_v;      // [2 * kv_size]
         Vec cp_ctx;    // [2 * query_size]
-        Vec cp_gate;   // [2 * intermediate_size]
+        Vec cp_gate;   // [2 * cp_intermediate_size]
         Vec cp_logits; // [cp_vocab]
         Vec cp_emb_tmp;
 
         Scratch()
             : talker_kv(talker_layers),
               cp_kv(cp_layers),
-              x(hidden_size),
-              normed(hidden_size),
               q(query_size),
               k(kv_size),
               v(kv_size),
               ctx(query_size),
-              gate(intermediate_size),
               logits(talker_vocab),
-              cp_x(2 * hidden_size),
-              cp_normed(2 * hidden_size),
+              cp_x(2 * cp_hidden_size),
+              cp_normed(2 * cp_hidden_size),
               cp_q(2 * query_size),
               cp_k(2 * kv_size),
               cp_v(2 * kv_size),
               cp_ctx(2 * query_size),
-              cp_gate(2 * intermediate_size),
-              cp_logits(cp_vocab),
-              cp_emb_tmp(hidden_size) {
+              cp_gate(2 * cp_intermediate_size),
+              cp_logits(cp_vocab) {
             for (auto& kv : cp_kv) kv.ensure(codebook_count);
-            for (auto& c : adaln_coeffs) c.resize(2 * hidden_size);
+        }
+
+        void init(std::uint32_t th, std::uint32_t ti, bool use_cp_proj) {
+            x.resize(th);
+            normed.resize(th);
+            gate.resize(ti);
+            cp_emb_tmp.resize(th);
+            if (use_cp_proj) cp_in_raw.resize(2 * th);
+            for (auto& c : adaln_coeffs) c.resize(2 * th);
         }
 
         void ensure_kv(std::size_t needed) {
@@ -467,7 +478,7 @@ struct CpuQwen3Talker::Impl {
         Vec h(text_hidden_size);
         cpu::gemv(pool, *text_fc1_w, emb.data(), h.data(), text_fc1_b.data(), false, false);
         for (float& x : h) x = x / (1.0f + std::exp(-x));
-        Vec out(hidden_size);
+        Vec out(talker_hidden);
         cpu::gemv(pool, *text_fc2_w, h.data(), out.data(), text_fc2_b.data(), false, false);
         return out;
     }
@@ -485,7 +496,7 @@ struct CpuQwen3Talker::Impl {
         pool.parallel_for(h.size(), 256, [&](std::size_t i0, std::size_t i1, std::size_t) {
             for (std::size_t i = i0; i < i1; ++i) h[i] = h[i] / (1.0f + std::exp(-h[i]));
         });
-        Vec out(n * hidden_size);
+        Vec out(n * talker_hidden);
         cpu::gemm(pool, *text_fc2_w, h.data(), out.data(), n, text_fc2_b.data(), false, false);
         return out;
     }
@@ -498,6 +509,8 @@ struct CpuQwen3Talker::Impl {
           text_fc2_b(load_row(store.at("talker.text_projection.linear_fc2.bias"))),
           talker_codec_emb(&store.at("talker.model.codec_embedding.weight")),
           talker_codec_head(&store.at("talker.codec_head.weight")),
+          talker_hidden(talker_codec_emb->shape.at(1)),
+          has_cp_proj(store.contains("talker.code_predictor.small_to_mtp_projection.weight")),
           conditioned(store.contains("speaker_embed.weight")),
           speaker_catalog(speakers.begin(), speakers.end()),
           talker_norm(load_row(store.at("talker.model.norm.weight"))),
@@ -506,6 +519,10 @@ struct CpuQwen3Talker::Impl {
         for (std::uint32_t i = 0; i < cp_steps; ++i) {
             cp_codec_embs[i] = &store.at("talker.code_predictor.model.codec_embedding." + std::to_string(i) + ".weight");
             cp_lm_heads[i] = &store.at("talker.code_predictor.lm_head." + std::to_string(i) + ".weight");
+        }
+        if (has_cp_proj) {
+            cp_proj_w = &store.at("talker.code_predictor.small_to_mtp_projection.weight");
+            cp_proj_b = load_row(store.at("talker.code_predictor.small_to_mtp_projection.bias"));
         }
         if (conditioned) {
             speaker_embed_table = &store.at("speaker_embed.weight");
@@ -519,6 +536,8 @@ struct CpuQwen3Talker::Impl {
         for (std::uint32_t i = 0; i < talker_layers; ++i) {
             talker.emplace_back(store, "talker.model.layers." + std::to_string(i));
         }
+        talker_inter = talker[0].gate_proj->shape.at(0);
+        sc.init(talker_hidden, talker_inter, has_cp_proj);
         cp.reserve(cp_layers);
         for (std::uint32_t i = 0; i < cp_layers; ++i) {
             cp.emplace_back(store, "talker.code_predictor.model.layers." + std::to_string(i));
@@ -573,9 +592,9 @@ struct CpuQwen3Talker::Impl {
                                                 const Qwen3GenerationOptions& opts,
                                                 const Vec* speaker_vec,
                                                 const Vec* style_vec) const {
-        const auto add_vecs = [](const Vec& a, const Vec& b) {
-            Vec out(hidden_size);
-            for (std::uint32_t i = 0; i < hidden_size; ++i) out[i] = a[i] + b[i];
+        const auto add_vecs = [&](const Vec& a, const Vec& b) {
+            Vec out(talker_hidden);
+            for (std::uint32_t i = 0; i < talker_hidden; ++i) out[i] = a[i] + b[i];
             return out;
         };
         const Vec codec_pad_emb = load_row(*talker_codec_emb, codec_pad_id);
@@ -591,22 +610,22 @@ struct CpuQwen3Talker::Impl {
             if (lang == 0) lang_prefix = {codec_nothink_id, codec_think_bos_id, codec_think_eos_id};
             else lang_prefix = {codec_think_id, codec_think_bos_id, lang, codec_think_eos_id};
             const std::size_t total_len = 3 + lang_prefix.size() + 1 + 1 + text_tokens.size() + 1 + 1;
-            embeds.reserve(total_len * hidden_size);
+            embeds.reserve(total_len * talker_hidden);
 
             for (const auto& r : role_embeds) push_vec(r);
             for (std::uint32_t cid : lang_prefix) push_vec(add_vecs(tts_pad_embed, load_row(*talker_codec_emb, cid)));
             push_vec(add_vecs(tts_pad_embed, *speaker_vec));
             push_vec(add_vecs(tts_bos_embed, codec_pad_emb));
             for (std::size_t ti = 0; ti < text_tokens.size(); ++ti) {
-                const float* tp = proj_text.data() + ti * hidden_size;
-                for (std::uint32_t c = 0; c < hidden_size; ++c) embeds.push_back(tp[c] + codec_pad_emb[c]);
+                const float* tp = proj_text.data() + ti * talker_hidden;
+                for (std::uint32_t c = 0; c < talker_hidden; ++c) embeds.push_back(tp[c] + codec_pad_emb[c]);
             }
             push_vec(add_vecs(tts_eos_embed, codec_pad_emb));
             push_vec(add_vecs(tts_pad_embed, codec_bos_emb));
 
             for (std::size_t pos = 0; pos < total_len; ++pos) {
-                float* row = embeds.data() + pos * hidden_size;
-                for (std::uint32_t c = 0; c < hidden_size; ++c) row[c] += (*speaker_vec)[c] + (*style_vec)[c];
+                float* row = embeds.data() + pos * talker_hidden;
+                for (std::uint32_t c = 0; c < talker_hidden; ++c) row[c] += (*speaker_vec)[c] + (*style_vec)[c];
             }
             return embeds;
         }
@@ -617,14 +636,14 @@ struct CpuQwen3Talker::Impl {
         if (lang == 0) codec_prefix = {codec_nothink_id, codec_think_bos_id, codec_think_eos_id, spk};
         else codec_prefix = {codec_think_id, codec_think_bos_id, lang, codec_think_eos_id, spk};
         const std::size_t total_len = 3 + codec_prefix.size() + 1 + text_tokens.size() + 1 + 1;
-        embeds.reserve(total_len * hidden_size);
+        embeds.reserve(total_len * talker_hidden);
 
         for (const auto& r : role_embeds) push_vec(r);
         for (std::uint32_t cid : codec_prefix) push_vec(add_vecs(tts_pad_embed, load_row(*talker_codec_emb, cid)));
         push_vec(add_vecs(tts_bos_embed, codec_pad_emb));
         for (std::size_t ti = 0; ti < text_tokens.size(); ++ti) {
-            const float* tp = proj_text.data() + ti * hidden_size;
-            for (std::uint32_t c = 0; c < hidden_size; ++c) embeds.push_back(tp[c] + codec_pad_emb[c]);
+            const float* tp = proj_text.data() + ti * talker_hidden;
+            for (std::uint32_t c = 0; c < talker_hidden; ++c) embeds.push_back(tp[c] + codec_pad_emb[c]);
         }
         push_vec(add_vecs(tts_eos_embed, codec_pad_emb));
         push_vec(add_vecs(tts_pad_embed, codec_bos_emb));
@@ -696,13 +715,13 @@ struct CpuQwen3Talker::Impl {
 
     // Batched causal prefill across ALL prompt tokens [0..T-1] using register-blocked GEMM!
     void run_talker_prefill(cpu::ThreadPool& pool, Vec& hidden, std::uint32_t T) const {
-        Vec normed(std::size_t{T} * hidden_size);
+        Vec normed(std::size_t{T} * talker_hidden);
         Vec q_buf(std::size_t{T} * query_size);
         Vec k_buf(std::size_t{T} * kv_size);
         Vec v_buf(std::size_t{T} * kv_size);
         Vec ctx_buf(std::size_t{T} * query_size);
-        Vec gate_buf(std::size_t{T} * intermediate_size);
-        Vec up_buf(std::size_t{T} * intermediate_size);
+        Vec gate_buf(std::size_t{T} * talker_inter);
+        Vec up_buf(std::size_t{T} * talker_inter);
 
         for (std::uint32_t l = 0; l < talker_layers; ++l) {
             const auto& blk = talker[l];
@@ -711,13 +730,13 @@ struct CpuQwen3Talker::Impl {
             // 1. Optional AdaLN + input_layernorm (pure FP32 SIMD, parallel across T tokens)
             pool.parallel_for(T, 1, [&](std::size_t t0, std::size_t t1, std::size_t) {
                 for (std::size_t t = t0; t < t1; ++t) {
-                    float* xr = hidden.data() + t * hidden_size;
-                    float* nr = normed.data() + t * hidden_size;
+                    float* xr = hidden.data() + t * talker_hidden;
+                    float* nr = normed.data() + t * talker_hidden;
                     if (conditioned) {
                         cpu::adaln_rmsnorm_f32(xr, adaln[l].norm.data(), sc.adaln_coeffs[l].data(),
-                                               blk.input_norm.data(), nr, hidden_size, 1e-6f);
+                                               blk.input_norm.data(), nr, talker_hidden, 1e-6f);
                     } else {
-                        cpu::rmsnorm_eps(xr, blk.input_norm.data(), nr, hidden_size, 1e-6f);
+                        cpu::rmsnorm_eps(xr, blk.input_norm.data(), nr, talker_hidden, 1e-6f);
                     }
                 }
             });
@@ -783,13 +802,13 @@ struct CpuQwen3Talker::Impl {
             // 6. post_norm + MLP (gate, up, SwiGLU, down + residual)
             pool.parallel_for(T, 1, [&](std::size_t t0, std::size_t t1, std::size_t) {
                 for (std::size_t t = t0; t < t1; ++t) {
-                    cpu::rmsnorm_eps(hidden.data() + t * hidden_size, blk.post_norm.data(),
-                                     normed.data() + t * hidden_size, hidden_size, 1e-6f);
+                    cpu::rmsnorm_eps(hidden.data() + t * talker_hidden, blk.post_norm.data(),
+                                     normed.data() + t * talker_hidden, talker_hidden, 1e-6f);
                 }
             });
             cpu::gemm(pool, *blk.gate_proj, normed.data(), gate_buf.data(), T, nullptr, false, false);
             cpu::gemm(pool, *blk.up_proj, normed.data(), up_buf.data(), T, nullptr, false, false);
-            pool.parallel_for(std::size_t{T} * intermediate_size, 256, [&](std::size_t i0, std::size_t i1, std::size_t) {
+            pool.parallel_for(std::size_t{T} * talker_inter, 256, [&](std::size_t i0, std::size_t i1, std::size_t) {
                 for (std::size_t i = i0; i < i1; ++i) {
                     const float g = gate_buf[i];
                     gate_buf[i] = (g / (1.0f + std::exp(-g))) * up_buf[i];
@@ -798,44 +817,49 @@ struct CpuQwen3Talker::Impl {
             cpu::gemm(pool, *blk.down_proj, gate_buf.data(), hidden.data(), T, nullptr, true, false);
         }
 
-        // Final norm on last prompt token -> sc.cp_x[0..1023] + logits -> sc.logits
-        cpu::rmsnorm_eps(hidden.data() + std::size_t{T - 1} * hidden_size, talker_norm.data(),
-                         sc.cp_x.data(), hidden_size, 1e-6f);
-        cpu::gemv(pool, *talker_codec_head, sc.cp_x.data(), sc.logits.data(), nullptr, false, false);
+        // Final norm on last prompt token -> past_dst[0..talker_hidden-1] + logits -> sc.logits
+        float* past_dst = has_cp_proj ? sc.cp_in_raw.data() : sc.cp_x.data();
+        cpu::rmsnorm_eps(hidden.data() + std::size_t{T - 1} * talker_hidden, talker_norm.data(),
+                         past_dst, talker_hidden, 1e-6f);
+        cpu::gemv(pool, *talker_codec_head, past_dst, sc.logits.data(), nullptr, false, false);
     }
 
-    // Single-token Talker decode at pos (reads sc.x, writes sc.cp_x[0..1023] and sc.logits)
+    // Single-token Talker decode at pos (reads sc.x, writes past_dst[0..talker_hidden-1] and sc.logits)
     void run_talker_decode(cpu::ThreadPool& pool, std::uint32_t pos) const {
         const auto& rope = sc.talker_rope[pos];
         for (std::uint32_t l = 0; l < talker_layers; ++l) {
             const auto& blk = talker[l];
             if (conditioned) {
                 cpu::adaln_rmsnorm_f32(sc.x.data(), adaln[l].norm.data(), sc.adaln_coeffs[l].data(),
-                                       blk.input_norm.data(), sc.normed.data(), hidden_size, 1e-6f);
+                                       blk.input_norm.data(), sc.normed.data(), talker_hidden, 1e-6f);
             } else {
-                cpu::rmsnorm_eps(sc.x.data(), blk.input_norm.data(), sc.normed.data(), hidden_size, 1e-6f);
+                cpu::rmsnorm_eps(sc.x.data(), blk.input_norm.data(), sc.normed.data(), talker_hidden, 1e-6f);
             }
             cpu::gemv_qkv(pool, *blk.q_proj, *blk.k_proj, *blk.v_proj,
                           sc.normed.data(), sc.q.data(), sc.k.data(), sc.v.data());
             run_single_attention(pool, blk, sc.q.data(), sc.k.data(), sc.v.data(), sc.ctx.data(),
                                  sc.talker_kv[l], rope, pos);
             cpu::gemv(pool, *blk.o_proj, sc.ctx.data(), sc.x.data(), nullptr, true, false);
-            cpu::rmsnorm_eps(sc.x.data(), blk.post_norm.data(), sc.normed.data(), hidden_size, 1e-6f);
+            cpu::rmsnorm_eps(sc.x.data(), blk.post_norm.data(), sc.normed.data(), talker_hidden, 1e-6f);
             cpu::gemv_swiglu(pool, *blk.gate_proj, *blk.up_proj, sc.normed.data(), sc.gate.data());
             cpu::gemv(pool, *blk.down_proj, sc.gate.data(), sc.x.data(), nullptr, true, false);
         }
-        cpu::rmsnorm_eps(sc.x.data(), talker_norm.data(), sc.cp_x.data(), hidden_size, 1e-6f);
-        cpu::gemv(pool, *talker_codec_head, sc.cp_x.data(), sc.logits.data(), nullptr, false, false);
+        float* past_dst = has_cp_proj ? sc.cp_in_raw.data() : sc.cp_x.data();
+        cpu::rmsnorm_eps(sc.x.data(), talker_norm.data(), past_dst, talker_hidden, 1e-6f);
+        cpu::gemv(pool, *talker_codec_head, past_dst, sc.logits.data(), nullptr, false, false);
     }
 
     // Fused Batch=2 CP prefill ([past_hidden, c0_emb]) + steps 1..14 -> fills frame_tokens[1..15] & accumulates next Talker input in sc.x!
     void run_code_predictor(cpu::ThreadPool& pool, std::uint32_t c0, const Vec& pad_plus_cond,
                             const Sampling& sub_sampling, std::mt19937_64& rng,
                             std::array<std::uint32_t, codebook_count>& frame_tokens) const {
-        // Put c0_emb in sc.cp_x[1024..2047] (sc.cp_x[0..1023] already has past_hidden!), init sc.x = pad_plus_cond + c0_emb
-        float* c0_dst = sc.cp_x.data() + hidden_size;
-        load_row_into(*talker_codec_emb, c0, std::span<float>(c0_dst, hidden_size));
-        for (std::uint32_t c = 0; c < hidden_size; ++c) sc.x[c] = pad_plus_cond[c] + c0_dst[c];
+        // Put c0_emb in raw/cp_x[talker_hidden .. 2*talker_hidden-1], init sc.x = pad_plus_cond + c0_emb
+        float* c0_dst = (has_cp_proj ? sc.cp_in_raw.data() : sc.cp_x.data()) + talker_hidden;
+        load_row_into(*talker_codec_emb, c0, std::span<float>(c0_dst, talker_hidden));
+        for (std::uint32_t c = 0; c < talker_hidden; ++c) sc.x[c] = pad_plus_cond[c] + c0_dst[c];
+        if (has_cp_proj) {
+            cpu::gemm(pool, *cp_proj_w, sc.cp_in_raw.data(), sc.cp_x.data(), 2, cp_proj_b.data(), false, false);
+        }
 
         // Batch=2 prefill across CP layers 0..4 (reads every CP weight ONCE for both pos 0 and pos 1!)
         for (std::uint32_t l = 0; l < cp_layers; ++l) {
@@ -843,8 +867,8 @@ struct CpuQwen3Talker::Impl {
             auto& kv = sc.cp_kv[l];
             const bool last_layer = (l + 1u == cp_layers);
 
-            cpu::rmsnorm_eps(sc.cp_x.data(), blk.input_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
-            cpu::rmsnorm_eps(sc.cp_x.data() + hidden_size, blk.input_norm.data(), sc.cp_normed.data() + hidden_size, hidden_size, 1e-6f);
+            cpu::rmsnorm_eps(sc.cp_x.data(), blk.input_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
+            cpu::rmsnorm_eps(sc.cp_x.data() + cp_hidden_size, blk.input_norm.data(), sc.cp_normed.data() + cp_hidden_size, cp_hidden_size, 1e-6f);
             cpu::gemm_qkv(pool, *blk.q_proj, *blk.k_proj, *blk.v_proj,
                           sc.cp_normed.data(), sc.cp_q.data(), sc.cp_k.data(), sc.cp_v.data(), 2);
 
@@ -893,15 +917,15 @@ struct CpuQwen3Talker::Impl {
 
             if (!last_layer) {
                 cpu::gemm(pool, *blk.o_proj, sc.cp_ctx.data(), sc.cp_x.data(), 2, nullptr, true, false);
-                cpu::rmsnorm_eps(sc.cp_x.data(), blk.post_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
-                cpu::rmsnorm_eps(sc.cp_x.data() + hidden_size, blk.post_norm.data(), sc.cp_normed.data() + hidden_size, hidden_size, 1e-6f);
+                cpu::rmsnorm_eps(sc.cp_x.data(), blk.post_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
+                cpu::rmsnorm_eps(sc.cp_x.data() + cp_hidden_size, blk.post_norm.data(), sc.cp_normed.data() + cp_hidden_size, cp_hidden_size, 1e-6f);
                 cpu::gemm_swiglu(pool, *blk.gate_proj, *blk.up_proj, sc.cp_normed.data(), sc.cp_gate.data(), 2);
                 cpu::gemm(pool, *blk.down_proj, sc.cp_gate.data(), sc.cp_x.data(), 2, nullptr, true, false);
             } else {
-                // Final CP layer only runs o_proj + MLP on pos 1 (sc.cp_x + hidden_size)!
-                float* x1 = sc.cp_x.data() + hidden_size;
+                // Final CP layer only runs o_proj + MLP on pos 1 (sc.cp_x + cp_hidden_size)!
+                float* x1 = sc.cp_x.data() + cp_hidden_size;
                 cpu::gemv(pool, *blk.o_proj, sc.cp_ctx.data(), x1, nullptr, true, false);
-                cpu::rmsnorm_eps(x1, blk.post_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
+                cpu::rmsnorm_eps(x1, blk.post_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
                 cpu::gemv_swiglu(pool, *blk.gate_proj, *blk.up_proj, sc.cp_normed.data(), sc.cp_gate.data());
                 cpu::gemv(pool, *blk.down_proj, sc.cp_gate.data(), x1, nullptr, true, false);
             }
@@ -909,32 +933,36 @@ struct CpuQwen3Talker::Impl {
 
         // Step 0 head & sample (c_1) from sc.cp_x[1024..2047]
         for (std::uint32_t step = 0; step < cp_steps; ++step) {
-            float* cur_x = (step == 0) ? (sc.cp_x.data() + hidden_size) : sc.cp_x.data();
+            float* cur_x = (step == 0) ? (sc.cp_x.data() + cp_hidden_size) : sc.cp_x.data();
             if (step > 0) {
                 const std::uint32_t pos = step + 1u;
                 for (std::uint32_t l = 0; l < cp_layers; ++l) {
                     const auto& blk = cp[l];
-                    cpu::rmsnorm_eps(cur_x, blk.input_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
+                    cpu::rmsnorm_eps(cur_x, blk.input_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
                     cpu::gemv_qkv(pool, *blk.q_proj, *blk.k_proj, *blk.v_proj,
                                   sc.cp_normed.data(), sc.cp_q.data(), sc.cp_k.data(), sc.cp_v.data());
                     run_single_attention(pool, blk, sc.cp_q.data(), sc.cp_k.data(), sc.cp_v.data(), sc.cp_ctx.data(),
                                          sc.cp_kv[l], cp_rope[pos], pos);
                     cpu::gemv(pool, *blk.o_proj, sc.cp_ctx.data(), cur_x, nullptr, true, false);
-                    cpu::rmsnorm_eps(cur_x, blk.post_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
+                    cpu::rmsnorm_eps(cur_x, blk.post_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
                     cpu::gemv_swiglu(pool, *blk.gate_proj, *blk.up_proj, sc.cp_normed.data(), sc.cp_gate.data());
                     cpu::gemv(pool, *blk.down_proj, sc.cp_gate.data(), cur_x, nullptr, true, false);
                 }
             }
-            cpu::rmsnorm_eps(cur_x, cp_norm.data(), sc.cp_normed.data(), hidden_size, 1e-6f);
+            cpu::rmsnorm_eps(cur_x, cp_norm.data(), sc.cp_normed.data(), cp_hidden_size, 1e-6f);
             cpu::gemv(pool, *cp_lm_heads[step], sc.cp_normed.data(), sc.cp_logits.data(), nullptr, false, false);
             const std::uint32_t tok = sample_cp_token(sc.cp_logits, sub_sampling, rng);
             frame_tokens[step + 1u] = tok;
 
-            load_row_into(*cp_codec_embs[step], tok, std::span<float>(sc.cp_emb_tmp.data(), hidden_size));
+            load_row_into(*cp_codec_embs[step], tok, std::span<float>(sc.cp_emb_tmp.data(), talker_hidden));
             if (step + 1u < cp_steps) {
-                std::memcpy(sc.cp_x.data(), sc.cp_emb_tmp.data(), hidden_size * sizeof(float));
+                if (has_cp_proj) {
+                    cpu::gemv(pool, *cp_proj_w, sc.cp_emb_tmp.data(), sc.cp_x.data(), cp_proj_b.data(), false, false);
+                } else {
+                    std::memcpy(sc.cp_x.data(), sc.cp_emb_tmp.data(), cp_hidden_size * sizeof(float));
+                }
             }
-            for (std::uint32_t c = 0; c < hidden_size; ++c) sc.x[c] += sc.cp_emb_tmp[c];
+            for (std::uint32_t c = 0; c < talker_hidden; ++c) sc.x[c] += sc.cp_emb_tmp[c];
         }
     }
 
@@ -968,7 +996,7 @@ struct CpuQwen3Talker::Impl {
             }
             speaker_vec = load_row(*speaker_embed_table, spk_id);
             style_vec = emotion_cond->make(opts.emotion_id, opts.energy, opts.style_strength);
-            for (std::uint32_t c = 0; c < hidden_size; ++c) {
+            for (std::uint32_t c = 0; c < talker_hidden; ++c) {
                 pad_plus_cond[c] = tts_pad_embed[c] + speaker_vec[c] + style_vec[c];
             }
             for (std::uint32_t i = 0; i < talker_layers; ++i) {
@@ -979,7 +1007,7 @@ struct CpuQwen3Talker::Impl {
 
         auto prefill_embeds = build_prefill_embeddings(
             text_tokens, opts, conditioned ? &speaker_vec : nullptr, conditioned ? &style_vec : nullptr);
-        const std::uint32_t prompt_len = static_cast<std::uint32_t>(prefill_embeds.size() / hidden_size);
+        const std::uint32_t prompt_len = static_cast<std::uint32_t>(prefill_embeds.size() / talker_hidden);
         sc.ensure_kv(prompt_len + opts.max_frames + 1);
         const auto t1 = now();
 

@@ -156,6 +156,7 @@ class ConditionedQwen3TTS(nn.Module):
         self.num_layers = num_layers
         self.num_speakers = int(num_speakers)
         self.num_emotions = int(num_emotions)
+        self.grad_checkpointing = False
         self.style_emotion_dropout_prob = float(style_emotion_dropout_prob)
         self.style_label_aux_prompt_weight = float(style_label_aux_prompt_weight)
         self.style_label_aux_audio_weight = float(style_label_aux_audio_weight)
@@ -286,19 +287,35 @@ class ConditionedQwen3TTS(nn.Module):
         for layer_idx, decoder_layer in enumerate(model.layers):
             adapter = self.speaker_adaln[str(layer_idx)]
             cond = spk_c if (layer_idx % 2 == 0) else sty_c
-            if cond is not None:
-                hidden_states = adapter(hidden_states, cond)
-            layer_out = decoder_layer(
-                hidden_states,
-                attention_mask=causal_mask,
-                position_ids=text_position_ids,
-                past_key_values=None,
-                output_attentions=False,
-                use_cache=False,
-                cache_position=cache_position,
-                position_embeddings=position_embeddings,
-            )
-            hidden_states = layer_out[0]
+            if self.grad_checkpointing and self.training:
+                def _run_layer(h_in, c_in, _adapter=adapter, _layer=decoder_layer):
+                    if c_in is not None:
+                        h_in = _adapter(h_in, c_in)
+                    return _layer(
+                        h_in,
+                        attention_mask=causal_mask,
+                        position_ids=text_position_ids,
+                        past_key_values=None,
+                        output_attentions=False,
+                        use_cache=False,
+                        cache_position=cache_position,
+                        position_embeddings=position_embeddings,
+                    )[0]
+                hidden_states = torch.utils.checkpoint.checkpoint(_run_layer, hidden_states, cond, use_reentrant=False)
+            else:
+                if cond is not None:
+                    hidden_states = adapter(hidden_states, cond)
+                layer_out = decoder_layer(
+                    hidden_states,
+                    attention_mask=causal_mask,
+                    position_ids=text_position_ids,
+                    past_key_values=None,
+                    output_attentions=False,
+                    use_cache=False,
+                    cache_position=cache_position,
+                    position_embeddings=position_embeddings,
+                )
+                hidden_states = layer_out[0]
 
         return model.norm(hidden_states)
 

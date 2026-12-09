@@ -40,6 +40,8 @@ struct DeviceInfo {
     std::string name;
     bool cpu = false;
     bool hardware_gpu = false;
+    bool discrete_gpu = false;
+    std::uint64_t vram_bytes = 0;
 };
 
 class GpuBuffer {

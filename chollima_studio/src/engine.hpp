@@ -14,15 +14,26 @@
 
 namespace studio {
 
+struct HardwareInfo {
+    bool probed = false;
+    bool has_gpu = false;
+    bool discrete_gpu = false;
+    std::uint64_t vram_bytes = 0;
+    double vram_gib = 0.0;
+    std::string gpu_name;
+    std::string recommended_model_id = "chollima2-int8";
+    std::string recommendation_reason;
+};
+
 struct EngineStatus {
     bool ready = false;
     bool starting = false;
-    std::string model_id = "chollima-fp16";
-    std::string model_name = "Chollima";
+    std::string model_id = "chollima2-int8";
+    std::string model_name = "Chollima 2";
     std::string family = "chollima";
     std::string device;
     std::string device_mode = "auto";
-    std::string weights = "fp16";
+    std::string weights = "int8";
     std::string vocoder = "istftnet3-48k";
     std::uint32_t sample_rate = 48000;
     bool tensor_cores = false;
@@ -74,6 +85,7 @@ public:
                     const std::string& device_mode = "auto");
     void shutdown();
 
+    HardwareInfo probe_hardware();
     EngineStatus status() const;
     std::vector<std::pair<std::uint32_t, std::string>> speakers() const;
     std::vector<std::string> emotions() const;
@@ -94,6 +106,7 @@ private:
         PfnTtsGetEmotions get_emotions = nullptr;
         PfnTtsSynthesize synthesize = nullptr;
         PfnTtsFreeResult free_result = nullptr;
+        PfnTtsProbeHardware probe_hardware = nullptr;
         std::string family;
     };
 

@@ -29,9 +29,9 @@ namespace {
 using Vec = std::vector<float>;
 using Weights = const Tensor*;
 
-constexpr std::uint32_t hidden_size = 1024;
+constexpr std::uint32_t cp_hidden_size = 1024;
 constexpr std::uint32_t text_hidden_size = 2048;
-constexpr std::uint32_t intermediate_size = 3072;
+constexpr std::uint32_t cp_intermediate_size = 3072;
 constexpr std::uint32_t talker_layers = 28;
 constexpr std::uint32_t cp_layers = 5;
 constexpr std::uint32_t query_heads = 16;
@@ -438,6 +438,13 @@ struct Qwen3Talker::Impl {
     std::array<Weights, cp_steps> cp_lm_heads;
     Weights talker_codec_head;
 
+    // Model dimensions (auto-detected: 0.6B = 1024/3072, 1.7B = 2048/6144)
+    std::uint32_t talker_hidden = cp_hidden_size;
+    std::uint32_t talker_inter = cp_intermediate_size;
+    bool has_cp_proj = false;
+    Weights cp_proj_w = nullptr;
+    GpuBuffer cp_proj_b;
+
     // Optional MOSS-style Speaker + Emotion/Energy conditioning (auto-detected)
     bool conditioned = false;
     Weights speaker_embed_table = nullptr;
@@ -481,9 +488,10 @@ struct Qwen3Talker::Impl {
         GpuBuffer talker_logits;  // mapped: 3072 floats
 
         // Code Predictor scratch
-        GpuBuffer cp_x;           // device: 1024 floats (receives past_hidden directly from Talker!)
-        GpuBuffer cp_y;           // device: 1024 floats
-        GpuBuffer cp_c0;          // device: 1024 floats (receives talker_emb[c_0])
+        GpuBuffer cp_in_raw;      // device: 2 * talker_hidden floats (only allocated when has_cp_proj == true)
+        GpuBuffer cp_x;           // device: 2 * cp_hidden_size floats
+        GpuBuffer cp_y;           // device: 2 * cp_hidden_size floats
+        GpuBuffer cp_c0;          // device: cp_hidden_size floats
         GpuBuffer cp_logits;      // device: 2048 floats
         GpuBuffer cp_tokens;      // mapped: 16 uint32
         GpuBuffer cp_draws;       // mapped: CpDraws
@@ -513,7 +521,7 @@ struct Qwen3Talker::Impl {
         Vec h(text_hidden_size);
         cpu::gemv(pool, *text_fc1_w, emb.data(), h.data(), text_fc1_b.data(), false, false);
         for (float& x : h) x = x / (1.0f + std::exp(-x));  // SiLU
-        Vec out(hidden_size);
+        Vec out(talker_hidden);
         cpu::gemv(pool, *text_fc2_w, h.data(), out.data(), text_fc2_b.data(), false, false);
         return out;
     }
@@ -573,6 +581,8 @@ struct Qwen3Talker::Impl {
           text_fc2_b(load_row(store.at("talker.text_projection.linear_fc2.bias"))),
           talker_codec_emb(&store.at("talker.model.codec_embedding.weight")),
           talker_codec_head(&store.at("talker.codec_head.weight")),
+          talker_hidden(talker_codec_emb->shape.at(1)),
+          has_cp_proj(store.contains("talker.code_predictor.small_to_mtp_projection.weight")),
           conditioned(store.contains("speaker_embed.weight")),
           speaker_catalog(speakers.begin(), speakers.end()),
           talker_norm(upload_norm(store, gpu, "talker.model.norm")),
@@ -580,6 +590,10 @@ struct Qwen3Talker::Impl {
         for (std::uint32_t i = 0; i < cp_steps; ++i) {
             cp_codec_embs[i] = &store.at("talker.code_predictor.model.codec_embedding." + std::to_string(i) + ".weight");
             cp_lm_heads[i] = &store.at("talker.code_predictor.lm_head." + std::to_string(i) + ".weight");
+        }
+        if (has_cp_proj) {
+            cp_proj_w = &store.at("talker.code_predictor.small_to_mtp_projection.weight");
+            cp_proj_b = upload_floats(gpu, load_row(store.at("talker.code_predictor.small_to_mtp_projection.bias")));
         }
         if (conditioned) {
             speaker_embed_table = &store.at("speaker_embed.weight");
@@ -601,6 +615,7 @@ struct Qwen3Talker::Impl {
                 cp.emplace_back(store, gpu, "talker.code_predictor.model.layers." + std::to_string(i));
             }
         });
+        talker_inter = talker[0].gate_proj->shape.at(0);
         for (const auto& blk : talker) {
             residual_modes |= gpu.linear_residual_mode(*blk.o_proj);
             residual_modes |= gpu.linear_residual_mode(*blk.down_proj);
@@ -627,6 +642,7 @@ struct Qwen3Talker::Impl {
                 for (const auto& blk : talker) blk.prepare(gpu);
                 for (const auto& blk : cp) blk.prepare(gpu);
                 gpu.prepare_projection(*talker_codec_head);
+                if (has_cp_proj) gpu.prepare_projection(*cp_proj_w);
                 for (const Tensor* h : cp_lm_heads) gpu.prepare_projection(*h);
                 s.talker_emb_data = gpu.upload(talker_codec_emb->data);
                 if (talker_codec_emb->dtype == DType::I8) {
@@ -639,29 +655,33 @@ struct Qwen3Talker::Impl {
                     }
                 }
             });
-            s.tts_pad_gpu = gpu.allocate_mapped_scratch(hidden_size * sizeof(float));
+            s.tts_pad_gpu = gpu.allocate_mapped_scratch(talker_hidden * sizeof(float));
             gpu.write(s.tts_pad_gpu, std::as_bytes(std::span(tts_pad_embed)));
             if (conditioned) {
                 s.adaln_coeffs.reserve(talker_layers);
                 for (std::uint32_t i = 0; i < talker_layers; ++i) {
-                    s.adaln_coeffs.push_back(gpu.allocate_mapped_scratch(2u * hidden_size * sizeof(float)));
+                    s.adaln_coeffs.push_back(gpu.allocate_mapped_scratch(2u * talker_hidden * sizeof(float)));
                 }
             }
 
-            const std::size_t talker_x_floats = std::max<std::size_t>(prefill_batch * hidden_size, 2049);
+            const std::size_t talker_x_floats = std::max<std::size_t>(prefill_batch * talker_hidden, 2049);
+            const std::size_t max_inter = std::max(talker_inter, cp_intermediate_size);
             s.talker_x = gpu.allocate_mapped_scratch(talker_x_floats * sizeof(float));
-            s.talker_y = gpu.allocate(prefill_batch * hidden_size * sizeof(float));
+            s.talker_y = gpu.allocate(prefill_batch * talker_hidden * sizeof(float));
             s.q = gpu.allocate(prefill_batch * query_size * sizeof(float));
             s.k = gpu.allocate(prefill_batch * kv_size * sizeof(float));
             s.v = gpu.allocate(prefill_batch * kv_size * sizeof(float));
             s.projected = gpu.allocate(prefill_batch * query_size * sizeof(float));
-            s.gate = gpu.allocate(prefill_batch * intermediate_size * sizeof(float));
-            s.up = gpu.allocate(prefill_batch * intermediate_size * sizeof(float));
+            s.gate = gpu.allocate(prefill_batch * max_inter * sizeof(float));
+            s.up = gpu.allocate(prefill_batch * max_inter * sizeof(float));
             s.talker_logits = gpu.allocate(talker_vocab * sizeof(float), true);
 
-            s.cp_x = gpu.allocate(2u * hidden_size * sizeof(float));
-            s.cp_y = gpu.allocate(2u * hidden_size * sizeof(float));
-            s.cp_c0 = gpu.allocate(hidden_size * sizeof(float));
+            if (has_cp_proj) {
+                s.cp_in_raw = gpu.allocate(2u * talker_hidden * sizeof(float));
+            }
+            s.cp_x = gpu.allocate(2u * cp_hidden_size * sizeof(float));
+            s.cp_y = gpu.allocate(2u * cp_hidden_size * sizeof(float));
+            s.cp_c0 = gpu.allocate(cp_hidden_size * sizeof(float));
             s.cp_logits = gpu.allocate(cp_vocab * sizeof(float));
             s.cp_tokens = gpu.allocate_mapped_scratch(codebook_count * sizeof(std::uint32_t));
             s.cp_draws = gpu.allocate_mapped_scratch(sizeof(CpDraws));
@@ -704,6 +724,8 @@ struct Qwen3Talker::Impl {
                       bool recorded_position, bool fused_local_rope,
                       std::uint32_t split_visible = 0, bool cache_only = false,
                       bool skip_qkv = false) const {
+        const std::uint32_t width = blk.o_proj->shape.at(0);
+        const std::uint32_t inter = blk.gate_proj->shape.at(0);
         const auto rec_proj = [&](const Tensor& w, const GpuBuffer& in, const GpuBuffer& out) {
             if (batch < 8 || !gpu.try_record_coop_project(w, in, out, batch)) {
                 gpu.record_project(w, in, out, batch);
@@ -712,7 +734,7 @@ struct Qwen3Talker::Impl {
         if (!skip_qkv) {
             if (batch != 1 || !gpu.try_record_norm_qkv(hx, blk.input_norm, *blk.q_proj, *blk.k_proj, *blk.v_proj,
                                                        s.q, s.k, s.v)) {
-                gpu_norm(gpu, hx, blk.input_norm, hy, hidden_size, batch);
+                gpu_norm(gpu, hx, blk.input_norm, hy, width, batch);
                 rec_proj(*blk.q_proj, hy, s.q);
                 rec_proj(*blk.k_proj, hy, s.k);
                 rec_proj(*blk.v_proj, hy, s.v);
@@ -751,17 +773,17 @@ struct Qwen3Talker::Impl {
         }
         if (batch != 1 || !residual_modes || !gpu.try_record_linear_residual(*blk.o_proj, s.projected, hx, residual_modes)) {
             rec_proj(*blk.o_proj, s.projected, hy);
-            gpu_element(gpu, hx, hy, s.q, hidden_size * batch, ElementOp::Add);
+            gpu_element(gpu, hx, hy, s.q, width * batch, ElementOp::Add);
         }
         if (batch != 1 || !gpu.try_record_norm_gated(*blk.gate_proj, *blk.up_proj, hx, blk.post_norm, s.gate)) {
-            gpu_norm(gpu, hx, blk.post_norm, hy, hidden_size, batch);
+            gpu_norm(gpu, hx, blk.post_norm, hy, width, batch);
             rec_proj(*blk.gate_proj, hy, s.gate);
             rec_proj(*blk.up_proj, hy, s.up);
-            gpu_element(gpu, s.gate, s.up, hy, intermediate_size * batch, ElementOp::SwiGLU);
+            gpu_element(gpu, s.gate, s.up, hy, inter * batch, ElementOp::SwiGLU);
         }
         if (batch != 1 || !residual_modes || !gpu.try_record_linear_residual(*blk.down_proj, s.gate, hx, residual_modes)) {
             rec_proj(*blk.down_proj, s.gate, hy);
-            gpu_element(gpu, hx, hy, s.q, hidden_size * batch, ElementOp::Add);
+            gpu_element(gpu, hx, hy, s.q, width * batch, ElementOp::Add);
         }
     }
 
@@ -779,11 +801,11 @@ struct Qwen3Talker::Impl {
                     record_block(talker[i], *cur, *alt, s, s.talker_kv[i], s.talker_rope,
                                  1, start, recorded_position, false, split_visible, false, true);
                 } else {
-                    if (!gpu.try_record_adaln(*cur, adaln[i].norm, s.adaln_coeffs[i], hidden_size, batch)) {
-                        gpu_norm(gpu, *cur, adaln[i].norm, *alt, hidden_size, batch);
+                    if (!gpu.try_record_adaln(*cur, adaln[i].norm, s.adaln_coeffs[i], talker_hidden, batch)) {
+                        gpu_norm(gpu, *cur, adaln[i].norm, *alt, talker_hidden, batch);
                         dispatch(gpu, "tts_element.comp", std::array{*cur, *alt, s.adaln_coeffs[i]},
-                                 std::array{hidden_size * batch, hidden_size, 2u},
-                                 (hidden_size * batch + 127u) / 128u);
+                                 std::array{talker_hidden * batch, talker_hidden, 2u},
+                                 (talker_hidden * batch + 127u) / 128u);
                     }
                     record_block(talker[i], *cur, *alt, s, s.talker_kv[i], s.talker_rope,
                                  batch, start, recorded_position, false, split_visible, false, false);
@@ -798,8 +820,9 @@ struct Qwen3Talker::Impl {
 
     void record_talker_step(const DeviceState& s, std::uint32_t split_visible) const {
         const GpuBuffer* final_x = record_talker_layers(s, 1, 0, true, split_visible);
-        gpu_norm(gpu, *final_x, talker_norm, s.cp_x, hidden_size, 1);
-        gpu.record_project(*talker_codec_head, s.cp_x, s.talker_logits, 1);
+        const GpuBuffer& past_dst = has_cp_proj ? s.cp_in_raw : s.cp_x;
+        gpu_norm(gpu, *final_x, talker_norm, past_dst, talker_hidden, 1);
+        gpu.record_project(*talker_codec_head, past_dst, s.talker_logits, 1);
     }
 
     void record_cp_steps(const DeviceState& s) const {
@@ -810,10 +833,17 @@ struct Qwen3Talker::Impl {
 
         bool used_b2 = false;
         if (s.use_cp_b2_prefill) {
-            // Write c_0 embedding directly into s.cp_x[1024..2047] so s.cp_x holds [past_hidden, c_0_emb]!
+            // Write c_0 embedding directly into raw/cp_x[talker_hidden .. 2*talker_hidden-1]
+            const GpuBuffer& cp_init_dst = has_cp_proj ? s.cp_in_raw : s.cp_x;
             dispatch(gpu, "qwen3_init_cp.comp",
-                     std::array{s.cp_tokens, s.talker_emb_data, t_scales, s.tts_pad_gpu, s.cp_x, s.talker_x},
-                     std::array{hidden_size, emb_fmt(*talker_codec_emb), hidden_size}, 1);
+                     std::array{s.cp_tokens, s.talker_emb_data, t_scales, s.tts_pad_gpu, cp_init_dst, s.talker_x},
+                     std::array{talker_hidden, emb_fmt(*talker_codec_emb), talker_hidden}, 1);
+            if (has_cp_proj) {
+                gpu.record_project(*cp_proj_w, s.cp_in_raw, s.cp_x, 2);
+                dispatch(gpu, "tts_element.comp", std::array{s.cp_x, cp_proj_b, s.q},
+                         std::array{2u * cp_hidden_size, cp_hidden_size, 4u},
+                         (2u * cp_hidden_size + 127u) / 128u);
+            }
 
             // Batch=2 fused prefill across CP layers 0..3 (reads weights ONCE for both pos 0 and pos 1!)
             for (std::uint32_t l = 0; l + 1u < cp_layers; ++l) {
@@ -851,24 +881,34 @@ struct Qwen3Talker::Impl {
                          std::array{1u}, query_heads);
                 if (!residual_modes || !gpu.try_record_linear_residual(*blk.o_proj, s.projected, s.cp_c0, residual_modes)) {
                     gpu.record_project(*blk.o_proj, s.projected, s.cp_y, 1);
-                    gpu_element(gpu, s.cp_c0, s.cp_y, s.q, hidden_size, ElementOp::Add);
+                    gpu_element(gpu, s.cp_c0, s.cp_y, s.q, cp_hidden_size, ElementOp::Add);
                 }
                 if (!gpu.try_record_norm_gated(*blk.gate_proj, *blk.up_proj, s.cp_c0, blk.post_norm, s.gate)) {
-                    gpu_norm(gpu, s.cp_c0, blk.post_norm, s.cp_y, hidden_size, 1);
+                    gpu_norm(gpu, s.cp_c0, blk.post_norm, s.cp_y, cp_hidden_size, 1);
                     gpu.record_project(*blk.gate_proj, s.cp_y, s.gate, 1);
                     gpu.record_project(*blk.up_proj, s.cp_y, s.up, 1);
-                    gpu_element(gpu, s.gate, s.up, s.cp_y, intermediate_size, ElementOp::SwiGLU);
+                    gpu_element(gpu, s.gate, s.up, s.cp_y, cp_intermediate_size, ElementOp::SwiGLU);
                 }
                 if (!residual_modes || !gpu.try_record_linear_residual(*blk.down_proj, s.gate, s.cp_c0, residual_modes)) {
                     gpu.record_project(*blk.down_proj, s.gate, s.cp_y, 1);
-                    gpu_element(gpu, s.cp_c0, s.cp_y, s.q, hidden_size, ElementOp::Add);
+                    gpu_element(gpu, s.cp_c0, s.cp_y, s.q, cp_hidden_size, ElementOp::Add);
                 }
             }
             used_b2 = true;
         } else {
-            dispatch(gpu, "qwen3_init_cp.comp",
-                     std::array{s.cp_tokens, s.talker_emb_data, t_scales, s.tts_pad_gpu, s.cp_c0, s.talker_x},
-                     std::array{hidden_size, emb_fmt(*talker_codec_emb), 0u}, 1);
+            if (has_cp_proj) {
+                gpu.record_project(*cp_proj_w, s.cp_in_raw, s.cp_x, 1);
+                gpu_element(gpu, s.cp_x, cp_proj_b, s.q, cp_hidden_size, ElementOp::Add);
+                dispatch(gpu, "qwen3_init_cp.comp",
+                         std::array{s.cp_tokens, s.talker_emb_data, t_scales, s.tts_pad_gpu, s.cp_in_raw, s.talker_x},
+                         std::array{talker_hidden, emb_fmt(*talker_codec_emb), 0u}, 1);
+                gpu.record_project(*cp_proj_w, s.cp_in_raw, s.cp_c0, 1);
+                gpu_element(gpu, s.cp_c0, cp_proj_b, s.q, cp_hidden_size, ElementOp::Add);
+            } else {
+                dispatch(gpu, "qwen3_init_cp.comp",
+                         std::array{s.cp_tokens, s.talker_emb_data, t_scales, s.tts_pad_gpu, s.cp_c0, s.talker_x},
+                         std::array{talker_hidden, emb_fmt(*talker_codec_emb), 0u}, 1);
+            }
             // Fallback sequential pos 0 (past_hidden)
             for (std::uint32_t l = 0; l < cp_layers; ++l) {
                 record_block(cp[l], s.cp_x, s.cp_y, s, s.cp_kv[l], s.cp_rope, 1, 0,
@@ -886,14 +926,19 @@ struct Qwen3Talker::Impl {
                 }
             }
             if (!gpu.try_record_norm_linear(*cp_lm_heads[step], cur_x, cp_norm, s.cp_logits, false, false)) {
-                gpu_norm(gpu, cur_x, cp_norm, s.cp_y, hidden_size, 1);
+                gpu_norm(gpu, cur_x, cp_norm, s.cp_y, cp_hidden_size, 1);
                 gpu.record_project(*cp_lm_heads[step], s.cp_y, s.cp_logits, 1);
             }
             const auto& e_scales = s.cp_emb_scales[step] ? s.cp_emb_scales[step] : s.cp_logits;
             const std::uint32_t write_next = (step + 1 < cp_steps) ? 1u : 0u;
+            const GpuBuffer& next_dst = has_cp_proj ? s.cp_in_raw : s.cp_x;
             dispatch(gpu, "qwen3_cp_sample_and_embed.comp",
-                     std::array{s.cp_logits, s.cp_emb_data[step], e_scales, s.cp_draws, s.cp_tokens, s.cp_x, s.talker_x},
-                     std::array{step, hidden_size, emb_fmt(*cp_codec_embs[step]), write_next}, 1);
+                     std::array{s.cp_logits, s.cp_emb_data[step], e_scales, s.cp_draws, s.cp_tokens, next_dst, s.talker_x},
+                     std::array{step, talker_hidden, emb_fmt(*cp_codec_embs[step]), write_next}, 1);
+            if (has_cp_proj && write_next) {
+                gpu.record_project(*cp_proj_w, s.cp_in_raw, s.cp_x, 1);
+                gpu_element(gpu, s.cp_x, cp_proj_b, s.q, cp_hidden_size, ElementOp::Add);
+            }
         }
     }
 
@@ -909,8 +954,8 @@ struct Qwen3Talker::Impl {
     }
 
     void build_cp_and_talker_recording(DeviceState& s) const {
-        gpu.begin_reusable(codebook_count * cp_layers * 10 + talker_layers * 20 + 96,
-                           codebook_count * cp_layers * 96 + talker_layers * 160 + 320);
+        gpu.begin_reusable(codebook_count * cp_layers * 10 + talker_layers * 20 + 160,
+                           codebook_count * cp_layers * 96 + talker_layers * 160 + 640);
         try {
             record_cp_steps(s);
             record_talker_step(s, 0);
@@ -940,8 +985,8 @@ struct Qwen3Talker::Impl {
             s.split_visible_cap = 0;
             return;
         }
-        gpu.begin_reusable(codebook_count * cp_layers * 10 + talker_layers * 20 + 96,
-                           codebook_count * cp_layers * 96 + talker_layers * 176 + 320);
+        gpu.begin_reusable(codebook_count * cp_layers * 10 + talker_layers * 20 + 160,
+                           codebook_count * cp_layers * 96 + talker_layers * 176 + 640);
         try {
             record_cp_steps(s);
             record_talker_step(s, bucket);
@@ -979,7 +1024,7 @@ struct Qwen3Talker::Impl {
     }
 
     void build_cp_recording(DeviceState& s) const {
-        gpu.begin_reusable(codebook_count * cp_layers * 10 + 64, codebook_count * cp_layers * 96 + 256);
+        gpu.begin_reusable(codebook_count * cp_layers * 10 + 128, codebook_count * cp_layers * 96 + 512);
         try {
             record_cp_steps(s);
             s.cp_full_rec = gpu.finish_reusable();
@@ -993,9 +1038,9 @@ struct Qwen3Talker::Impl {
                                                 const Qwen3GenerationOptions& opts,
                                                 const Vec* speaker_vec,
                                                 const Vec* style_vec) const {
-        const auto add_vecs = [](const Vec& a, const Vec& b) {
-            Vec out(hidden_size);
-            for (std::uint32_t i = 0; i < hidden_size; ++i) out[i] = a[i] + b[i];
+        const auto add_vecs = [&](const Vec& a, const Vec& b) {
+            Vec out(talker_hidden);
+            for (std::uint32_t i = 0; i < talker_hidden; ++i) out[i] = a[i] + b[i];
             return out;
         };
 
@@ -1013,7 +1058,7 @@ struct Qwen3Talker::Impl {
                 lang_prefix = {codec_think_id, codec_think_bos_id, lang, codec_think_eos_id};
             }
             const std::size_t total_len = 3 + lang_prefix.size() + 1 + 1 + text_tokens.size() + 1 + 1;
-            embeds.reserve(total_len * hidden_size);
+            embeds.reserve(total_len * talker_hidden);
 
             for (const auto& r : role_embeds) push_vec(r);
             for (std::uint32_t cid : lang_prefix) {
@@ -1030,8 +1075,8 @@ struct Qwen3Talker::Impl {
 
             // MOSS additive speaker + style bias across ALL prefill positions
             for (std::size_t pos = 0; pos < total_len; ++pos) {
-                float* row = embeds.data() + pos * hidden_size;
-                for (std::uint32_t c = 0; c < hidden_size; ++c) {
+                float* row = embeds.data() + pos * talker_hidden;
+                for (std::uint32_t c = 0; c < talker_hidden; ++c) {
                     row[c] += (*speaker_vec)[c] + (*style_vec)[c];
                 }
             }
@@ -1050,7 +1095,7 @@ struct Qwen3Talker::Impl {
             codec_prefix = {codec_think_id, codec_think_bos_id, lang, codec_think_eos_id, spk};
         }
         const std::size_t total_len = 3 + codec_prefix.size() + 1 + text_tokens.size() + 1 + 1;
-        embeds.reserve(total_len * hidden_size);
+        embeds.reserve(total_len * talker_hidden);
 
         for (const auto& r : role_embeds) push_vec(r);
         for (std::uint32_t cid : codec_prefix) {
@@ -1099,14 +1144,14 @@ struct Qwen3Talker::Impl {
 
         const auto prefill_embeds = build_prefill_embeddings(
             text_tokens, opts, conditioned ? &speaker_vec : nullptr, conditioned ? &style_vec : nullptr);
-        const std::uint32_t prompt_len = static_cast<std::uint32_t>(prefill_embeds.size() / hidden_size);
+        const std::uint32_t prompt_len = static_cast<std::uint32_t>(prefill_embeds.size() / talker_hidden);
         ensure_device_state(prompt_len + opts.max_frames + 1);
         auto& s = *dev;
 
         // Refresh per-utterance GPU conditioning buffers (no command-buffer re-recording needed!)
         if (conditioned) {
-            Vec pad_plus_cond(hidden_size);
-            for (std::uint32_t c = 0; c < hidden_size; ++c) {
+            Vec pad_plus_cond(talker_hidden);
+            for (std::uint32_t c = 0; c < talker_hidden; ++c) {
                 pad_plus_cond[c] = tts_pad_embed[c] + speaker_vec[c] + style_vec[c];
             }
             gpu.write(s.tts_pad_gpu, std::as_bytes(std::span(pad_plus_cond)));
@@ -1123,7 +1168,7 @@ struct Qwen3Talker::Impl {
         for (std::uint32_t start = 0; start < batch_prefix; start += prefill_batch) {
             const std::uint32_t count = std::min(prefill_batch, batch_prefix - start);
             gpu.write(s.talker_x, std::as_bytes(std::span(prefill_embeds).subspan(
-                                      std::size_t{start} * hidden_size, std::size_t{count} * hidden_size)));
+                                      std::size_t{start} * talker_hidden, std::size_t{count} * talker_hidden)));
             gpu.begin();
             try {
                 (void)record_talker_layers(s, count, start, false, 0);
@@ -1136,7 +1181,7 @@ struct Qwen3Talker::Impl {
 
         // Run final prefill position [prompt_len - 1] via replay_talker_at:
         gpu.write(s.talker_x, std::as_bytes(std::span(prefill_embeds).subspan(
-                                  std::size_t{batch_prefix} * hidden_size, hidden_size)));
+                                  std::size_t{batch_prefix} * talker_hidden, talker_hidden)));
         replay_talker_at(s, batch_prefix);
         const auto t2 = now();
 
